@@ -7,6 +7,7 @@ mod app;
 mod apps;
 mod config;
 mod device;
+mod display_pin;
 mod scrcpy;
 mod single_instance;
 mod volume;

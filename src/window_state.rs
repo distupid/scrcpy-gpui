@@ -128,6 +128,11 @@ mod imp {
         }
     }
 
+    pub fn screen_height() -> i32 {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CYSCREEN};
+        unsafe { GetSystemMetrics(SM_CYSCREEN) }
+    }
+
     pub fn bring_to_front(pid: u32) -> bool {
         let Some(hwnd) = hwnd_for(pid) else { return false };
         unsafe {
@@ -141,7 +146,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{bring_to_front, rect_for_pid, rect_for_pid_or_title, set_topmost};
+pub use imp::{bring_to_front, rect_for_pid, rect_for_pid_or_title, screen_height, set_topmost};
 
 #[cfg(not(windows))]
 pub fn rect_for_pid(_pid: u32) -> Option<WindowRect> {
@@ -158,4 +163,8 @@ pub fn set_topmost(_pid: u32, _topmost: bool) -> bool {
 #[cfg(not(windows))]
 pub fn bring_to_front(_pid: u32) -> bool {
     false
+}
+#[cfg(not(windows))]
+pub fn screen_height() -> i32 {
+    1080
 }

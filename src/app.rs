@@ -6,12 +6,12 @@ use crate::apps::{self, UserApp};
 use crate::config::{self, AppConfig, CardKind, Params, WindowCard, APP_TITLE};
 use crate::device::{explain_error_zh, Adb, Device};
 use crate::scrcpy::{self, ProcessManager, Runtime};
-use crate::{volume, window_state};
+use crate::{display_pin, volume, window_state};
 use gpui::{
     div, img, prelude::*, px, rgb, App, ClickEvent, ClipboardItem, Context, Div, FocusHandle,
-    FontWeight, KeyDownEvent, SharedString, Window,
+    FontWeight, KeyDownEvent, ObjectFit, SharedString, Window,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
@@ -67,6 +67,9 @@ enum Field {
 }
 
 enum UiEvent {
+    RunningApps(HashSet<String>, String),
+    PinLog(String, bool), // (message, is_error)
+    DisplayPinned(u64, u32), // card_id, virtual display id
     Devices(Result<Vec<Device>, String>),
     WifiConnected(Result<String, String>, String),
     Wireless(Result<(String, Vec<String>), String>),
@@ -130,17 +133,37 @@ pub struct AppView {
     scrcpy_version_label: String,
     adb_version_label: String,
     dirty_config: bool,
+    /// Packages with a live process on the designated device
+    /// (green-dot running state in the app grid).
+    running_packages: HashSet<String>,
+    fetching_running: bool,
+    /// card_id -> virtual display id discovered after start; the
+    /// guard poll keeps the card's app pinned to it.
+    pinned_displays: HashMap<u64, u32>,
+    pin_check_in_flight: bool,
+    /// Volume worker: UI only enqueues (pid, volume); a background
+    /// thread coalesces and applies via one WASAPI enumeration.
+    vol_tx: Sender<(u32, u8)>,
 }
 
 impl AppView {
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
-        cfg: AppConfig,
+        mut cfg: AppConfig,
         cfg_path: PathBuf,
         runtime: Runtime,
         startup_logs: Vec<String>,
     ) -> Self {
+        // Migrate the old landscape default (1920x1080/240) to the
+        // portrait default (1080x1920/320, window height = screen
+        // height). Only when params are exactly the old default, so
+        // user-customised params are untouched.
+        if cfg.params.res_w == 1920 && cfg.params.res_h == 1080 && cfg.params.dpi == 240 {
+            cfg.params.res_w = 1080;
+            cfg.params.res_h = 1920;
+            cfg.params.dpi = 320;
+        }
         let adb = Adb::new(runtime.adb.clone());
         let procs = ProcessManager::new(runtime.scrcpy.clone());
         let scrcpy_version_label = scrcpy::scrcpy_version(&runtime.scrcpy)
@@ -150,6 +173,31 @@ impl AppView {
             .version()
             .unwrap_or_else(|| "adb 未找到".into());
         let (tx, rx) = channel();
+        // Volume worker thread: coalesce bursts (slider drags) for
+        // 60ms, keep only the latest value per PID, then apply all
+        // with a single WASAPI session enumeration off the UI thread.
+        let (vol_tx, vol_rx) = channel::<(u32, u8)>();
+        std::thread::spawn(move || {
+            while let Ok(first) = vol_rx.recv() {
+                let mut latest: HashMap<u32, u8> = HashMap::new();
+                latest.insert(first.0, first.1);
+                let deadline = std::time::Instant::now() + Duration::from_millis(60);
+                loop {
+                    let remain = deadline.saturating_duration_since(std::time::Instant::now());
+                    if remain.is_zero() {
+                        break;
+                    }
+                    match vol_rx.recv_timeout(remain) {
+                        Ok((pid, vol)) => {
+                            latest.insert(pid, vol);
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let targets: Vec<(u32, u8)> = latest.into_iter().collect();
+                let _ = volume::set_process_volumes(&targets);
+            }
+        });
         let (proc_log_tx, proc_log_rx) = channel();
         let res_w_text = cfg.params.res_w.to_string();
         let res_h_text = cfg.params.res_h.to_string();
@@ -188,6 +236,11 @@ impl AppView {
             scrcpy_version_label,
             adb_version_label,
             dirty_config: false,
+            running_packages: HashSet::new(),
+            fetching_running: false,
+            pinned_displays: HashMap::new(),
+            pin_check_in_flight: false,
+            vol_tx,
         };
         for line in startup_logs {
             view.log(LogLevel::Warn, line);
@@ -423,18 +476,24 @@ impl AppView {
     /// height capped (width scaled proportionally), bitrate and fps capped,
     /// so two video apps stay within the phone's codec budget.
     fn apply_safe_encoder_params(&mut self, card_id: u64) {
-        let max_h = self.cfg.encoder_max_height.max(360);
+        // Pixel-area budget (1920 * encoder_max_height): portrait
+        // 1080x1920 has the same area as landscape 1920x1080 and
+        // passes untouched; only larger frames scale down.
+        let max_pixels = 1920u64 * (self.cfg.encoder_max_height.max(360) as u64);
         let cap_mbps = self.cfg.encoder_bitrate_cap_mbps.max(1);
         let Some(card) = self.cfg.cards.iter_mut().find(|c| c.id == card_id) else {
             return;
         };
         let p = &mut card.params;
         let mut notes = Vec::new();
-        if p.res_h > max_h {
-            let w = (p.res_w as u64 * max_h as u64 / p.res_h as u64) as u32;
-            notes.push(format!("分辨率 {}x{}->{w}x{max_h}", p.res_w, p.res_h));
-            p.res_w = w.max(320);
-            p.res_h = max_h;
+        let pixels = p.res_w as u64 * p.res_h as u64;
+        if pixels > max_pixels {
+            let scale = (max_pixels as f64 / pixels as f64).sqrt();
+            let w = ((p.res_w as f64 * scale) as u32).max(320);
+            let h = ((p.res_h as f64 * scale) as u32).max(320);
+            notes.push(format!("分辨率 {}x{}->{w}x{h}", p.res_w, p.res_h));
+            p.res_w = w;
+            p.res_h = h;
         }
         if p.bitrate_mbps > cap_mbps {
             notes.push(format!("码率 {}M->{cap_mbps}M", p.bitrate_mbps));
@@ -531,11 +590,22 @@ impl AppView {
             LogLevel::Cmd,
             format!("$ {}", scrcpy::command_preview(&card, self.procs.version)),
         );
+        // Snapshot display ids BEFORE scrcpy creates the virtual
+        // display, so the new id can be identified and pinned.
+        let pin_target = if card.kind == CardKind::Virtual && card.package.is_some() {
+            let adb = Adb::new(self.runtime.adb.clone());
+            Some(display_pin::list_display_ids(&adb, &card.serial))
+        } else {
+            None
+        };
         match self.procs.start(&card, self.proc_log_tx.clone()) {
             Ok(pid) => {
                 self.log(LogLevel::Ok, format!("{} 已启动，PID {pid}", card.title));
                 self.status = format!("{} 运行中", card.title);
                 self.apply_volume_to(card_id);
+                if let (Some(before), Some(package)) = (pin_target, card.package.clone()) {
+                    self.spawn_display_pin(card_id, card.serial.clone(), package, before);
+                }
                 // scrcpy < 3.0 fallback: launch the app via monkey.
                 if let Some(pkg) = &card.package {
                     if !self
@@ -562,7 +632,138 @@ impl AppView {
         self.mark_dirty();
     }
 
+    /// Background: wait for the new virtual display to appear,
+    /// record its id for the guard, and make sure the app is on it
+    /// (am start --display) even if --start-app raced.
+    fn spawn_display_pin(
+        &mut self,
+        card_id: u64,
+        serial: String,
+        package: String,
+        before: HashSet<u32>,
+    ) {
+        let adb = Adb::new(self.runtime.adb.clone());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(500));
+                let now = display_pin::list_display_ids(&adb, &serial);
+                let fresh: Vec<u32> = now
+                    .difference(&before)
+                    .copied()
+                    .filter(|id| *id != 0)
+                    .collect();
+                if let Some(display_id) = fresh.into_iter().max() {
+                    let _ = tx.send(UiEvent::DisplayPinned(card_id, display_id));
+                    // Ensure the app task sits on this display.
+                    let tasks = display_pin::fetch_tasks(&adb, &serial);
+                    let on_it = tasks
+                        .iter()
+                        .any(|t| t.package == package && t.display_id == display_id);
+                    if !on_it {
+                        let task_id = tasks
+                            .iter()
+                            .find(|t| t.package == package)
+                            .and_then(|t| t.task_id);
+                        match display_pin::pull_back(&adb, &serial, &package, task_id, display_id)
+                        {
+                            Ok(how) => {
+                                let _ = tx.send(UiEvent::PinLog(
+                                    format!(
+                                        "已固定 {package} 到虚拟屏 display {display_id}（{how}）"
+                                    ),
+                                    false,
+                                ));
+                            }
+                            Err(e) => {
+                                let _ = tx.send(UiEvent::PinLog(e, true));
+                            }
+                        }
+                    } else {
+                        let _ = tx.send(UiEvent::PinLog(
+                            format!("{package} 已固定在虚拟屏 display {display_id}，守护中（跳回主屏将自动拉回）"),
+                            false,
+                        ));
+                    }
+                    return;
+                }
+            }
+            let _ = tx.send(UiEvent::PinLog(
+                format!("未能识别 {package} 的虚拟屏 display id，守护未启动（App 仍由 --start-app=+ 启动在虚拟屏）"),
+                true,
+            ));
+        });
+    }
+
+    /// Guard poll (background): every pinned card's app must stay on
+    /// its virtual display; if it migrated, pull it back.
+    fn spawn_pin_guard(&mut self) {
+        if self.pin_check_in_flight || self.pinned_displays.is_empty() {
+            return;
+        }
+        let targets: Vec<(u64, String, String, u32)> = self
+            .pinned_displays
+            .iter()
+            .filter_map(|(card_id, display_id)| {
+                let card = self.cfg.cards.iter().find(|c| c.id == *card_id)?;
+                if self.procs.pid_of(*card_id).is_none() {
+                    return None;
+                }
+                Some((
+                    *card_id,
+                    card.serial.clone(),
+                    card.package.clone()?,
+                    *display_id,
+                ))
+            })
+            .collect();
+        if targets.is_empty() {
+            return;
+        }
+        self.pin_check_in_flight = true;
+        let adb = Adb::new(self.runtime.adb.clone());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            // Group by serial: one dumpsys per device.
+            let mut serials: Vec<String> = targets.iter().map(|t| t.1.clone()).collect();
+            serials.sort();
+            serials.dedup();
+            for serial in serials {
+                let tasks = display_pin::fetch_tasks(&adb, &serial);
+                for (_, _, package, display_id) in
+                    targets.iter().filter(|t| t.1 == serial)
+                {
+                    let mine: Vec<_> =
+                        tasks.iter().filter(|t| &t.package == package).collect();
+                    if mine.is_empty() {
+                        continue; // app closed; nothing to pin
+                    }
+                    if mine.iter().any(|t| t.display_id == *display_id) {
+                        continue; // still pinned
+                    }
+                    let task_id = mine.first().and_then(|t| t.task_id);
+                    let from = mine.first().map(|t| t.display_id).unwrap_or(0);
+                    match display_pin::pull_back(&adb, &serial, package, task_id, *display_id) {
+                        Ok(how) => {
+                            let _ = tx.send(UiEvent::PinLog(
+                                format!(
+                                    "检测到 {package} 跳到 display {from}，已拉回虚拟屏 display {display_id}（{how}）"
+                                ),
+                                false,
+                            ));
+                        }
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::PinLog(e, true));
+                        }
+                    }
+                }
+            }
+            let _ = tx.send(UiEvent::PinLog(String::new(), false)); // guard done marker
+        });
+    }
+
     fn stop_card(&mut self, card_id: u64) {
+        self.pinned_displays.remove(&card_id);
         if let Some(card) = self.cfg.cards.iter_mut().find(|c| c.id == card_id) {
             card.encoder_queued = false;
         }
@@ -603,6 +804,15 @@ impl AppView {
         id
     }
 
+    /// Popup window size for a virtual display: height = Windows
+    /// screen height (user default), width follows the display
+    /// aspect (portrait by default).
+    fn portrait_window_size(params: &Params) -> (i32, i32) {
+        let screen_h = window_state::screen_height().max(480);
+        let w = (screen_h as i64 * params.res_w.max(1) as i64 / params.res_h.max(1) as i64) as i32;
+        (w.clamp(240, 1920), screen_h)
+    }
+
     fn new_virtual(&mut self, params: Params, source: &str) {
         let Some(serial) = self.designated_serial() else {
             self.log(LogLevel::Warn, "请先在左侧指定一台设备。".into());
@@ -621,6 +831,7 @@ impl AppView {
             params.title.trim().to_string()
         };
         let cascade = (n % 3) as i32 * 40;
+        let (win_w, win_h) = Self::portrait_window_size(&params);
         let card = WindowCard {
             kind: CardKind::Virtual,
             title: title.clone(),
@@ -629,9 +840,9 @@ impl AppView {
             borderless: params.borderless,
             pinned: params.always_on_top,
             x: 700 + cascade,
-            y: 80 + cascade,
-            w: (params.res_w as i32 * 2) / 3,
-            h: (params.res_h as i32 * 2) / 3,
+            y: 0,
+            w: win_w,
+            h: win_h,
             params,
             ..WindowCard::default()
         };
@@ -739,9 +950,9 @@ impl AppView {
                     borderless: params.borderless,
                     pinned: params.always_on_top,
                     x: 700,
-                    y: 80,
-                    w: (params.res_w as i32 * 2) / 3,
-                    h: (params.res_h as i32 * 2) / 3,
+                    y: 0,
+                    w: Self::portrait_window_size(&params).0,
+                    h: Self::portrait_window_size(&params).1,
                     params,
                     ..WindowCard::default()
                 };
@@ -803,8 +1014,11 @@ impl AppView {
         } else {
             card.volume
         };
-        // Session may not exist until audio starts; tick() retries.
-        let _ = volume::set_process_volume(pid, vol);
+        // Enqueue only: the volume worker coalesces bursts and
+        // applies off-thread with one WASAPI enumeration, so slider
+        // drags never block the UI. Session may not exist until
+        // audio starts; tick() retries periodically.
+        let _ = self.vol_tx.send((pid, vol));
     }
 
     fn on_global_volume(&mut self, v: u8) {
@@ -843,6 +1057,25 @@ impl AppView {
         self.mark_dirty();
     }
 
+    fn refresh_running_apps(&mut self) {
+        if self.fetching_running || self.apps.is_empty() {
+            return;
+        }
+        let Some(serial) = self.designated_serial() else {
+            return;
+        };
+        if self.apps_fetched_for.as_deref() != Some(serial.as_str()) {
+            return;
+        }
+        self.fetching_running = true;
+        let adb = Adb::new(self.runtime.adb.clone());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let running = display_pin::running_packages(&adb, &serial);
+            let _ = tx.send(UiEvent::RunningApps(running, serial));
+        });
+    }
+
     // ---------- tick ----------
     fn tick(&mut self) {
         self.tick_count += 1;
@@ -865,6 +1098,7 @@ impl AppView {
             self.log(level, format!("[{title}] {line}"));
         }
         for card_id in self.procs.poll_exited() {
+            self.pinned_displays.remove(&card_id);
             if let Some(title) = self
                 .cfg
                 .cards
@@ -901,8 +1135,16 @@ impl AppView {
                 }
             }
         }
+        // Virtual-display pin guard (~every 2s, background thread).
+        if self.tick_count % 4 == 0 {
+            self.spawn_pin_guard();
+        }
+        // Running-app dots refresh (~every 3s, background thread).
+        if self.tick_count % 6 == 0 {
+            self.refresh_running_apps();
+        }
         // Re-apply locked volume periodically (sessions appear late).
-        if self.cfg.volume_locked && self.tick_count % 4 == 0 {
+        if self.cfg.volume_locked && self.tick_count % 10 == 0 {
             for id in self.procs.running_ids() {
                 self.apply_volume_to(id);
             }
@@ -1059,6 +1301,27 @@ impl AppView {
                     }
                 }
             }
+            UiEvent::RunningApps(running, serial) => {
+                self.fetching_running = false;
+                if self.designated_serial().as_deref() == Some(serial.as_str()) {
+                    self.running_packages = running;
+                }
+            }
+            UiEvent::DisplayPinned(card_id, display_id) => {
+                if self.procs.pid_of(card_id).is_some() {
+                    self.pinned_displays.insert(card_id, display_id);
+                }
+            }
+            UiEvent::PinLog(message, is_error) => {
+                if message.is_empty() {
+                    self.pin_check_in_flight = false;
+                } else {
+                    self.log(
+                        if is_error { LogLevel::Warn } else { LogLevel::Ok },
+                        message,
+                    );
+                }
+            }
             UiEvent::ProcLog(card_id, line) => {
                 self.log(LogLevel::Info, format!("[{card_id}] {line}"));
             }
@@ -1138,6 +1401,8 @@ fn base_btn(label: impl Into<SharedString>, variant: BtnVariant) -> Div {
         .flex()
         .items_center()
         .justify_center()
+        .flex_shrink_0()
+        .min_h(px(28.))
         .gap_1()
         .px_2()
         .py_1()
@@ -1146,6 +1411,9 @@ fn base_btn(label: impl Into<SharedString>, variant: BtnVariant) -> Div {
         .border_color(rgb(border))
         .bg(rgb(bg))
         .text_size(px(12.))
+        .text_center()
+        .whitespace_nowrap()
+        .overflow_hidden()
         .text_color(rgb(text))
         .cursor_pointer()
         .hover(|s| s.bg(rgb(0x2b303a)))
@@ -1179,7 +1447,15 @@ fn app_icon(name: &str, color: u32, size_px: f32, icon_path: Option<&PathBuf>) -
             .flex_shrink_0()
             .rounded(px(size_px * 0.24))
             .overflow_hidden()
-            .child(img(path.clone()).w(px(size_px)).h(px(size_px)));
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                img(path.clone())
+                    .w(px(size_px))
+                    .h(px(size_px))
+                    .object_fit(ObjectFit::Cover),
+            );
     }
     let initial: String = name.chars().take(1).collect();
     div()
@@ -1192,6 +1468,8 @@ fn app_icon(name: &str, color: u32, size_px: f32, icon_path: Option<&PathBuf>) -
         .rounded(px(size_px * 0.24))
         .bg(rgb(color))
         .text_size(px((size_px * 0.44).round()))
+        .text_center()
+        .overflow_hidden()
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(0xffffff))
         .child(initial)
@@ -1210,10 +1488,14 @@ fn badge(label: String, bg: u32, text: u32) -> Div {
     div()
         .flex()
         .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .min_h(px(18.))
         .gap_1()
         .px_2()
         .py_0()
         .rounded_full()
+        .whitespace_nowrap()
         .bg(rgb(bg))
         .text_size(px(11.))
         .text_color(rgb(text))
@@ -1323,12 +1605,13 @@ impl AppView {
         let mut left = div()
             .flex_1()
             .min_w_0()
-            .child(div().text_size(px(12.5)).child(label.to_string()));
+            .child(div().text_size(px(12.5)).truncate().child(label.to_string()));
         if let Some(mono) = mono {
             left = left.child(
                 div()
                     .text_size(px(10.5))
                     .text_color(rgb(FAINT))
+                    .truncate()
                     .child(mono),
             );
         }
@@ -1396,8 +1679,7 @@ impl AppView {
             .text_size(px(12.5))
             .text_color(rgb(if value.is_empty() { FAINT } else { TEXT }))
             .cursor_pointer()
-            .overflow_hidden()
-            .whitespace_nowrap()
+            .truncate()
             .when(mono, |d| d)
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, window, cx| {
                 this.focused_field = Some(field);
@@ -1423,6 +1705,7 @@ impl AppView {
             .bg(rgb(INSET))
             .text_size(px(12.5))
             .text_color(rgb(TEXT))
+            .truncate()
             .cursor_pointer()
             .hover(|s| s.border_color(rgb(ACCENT)))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
@@ -1466,6 +1749,7 @@ impl AppView {
                                     .bg(rgb(PRIMARY))
                                     .text_color(rgb(0xffffff))
                                     .text_size(px(15.))
+                                    .text_center()
                                     .child("▣"),
                             )
                             .child(
@@ -1649,16 +1933,14 @@ impl AppView {
                         .mt_1()
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .overflow_hidden()
-                        .whitespace_nowrap()
+                        .truncate()
                         .child(self.designated_name()),
                 )
                 .child(
                     div()
                         .text_size(px(11.))
                         .text_color(rgb(MUTED))
-                        .overflow_hidden()
-                        .whitespace_nowrap()
+                        .truncate()
                         .child(format!(
                             "{} · {}",
                             serial_label,
@@ -1686,6 +1968,7 @@ impl AppView {
                         .mt_1()
                         .text_size(px(10.))
                         .text_color(rgb(FAINT))
+                        .truncate()
                         .child(format!(
                             "$ adb -s {serial_label} shell pm list packages -3"
                         )),
@@ -1841,8 +2124,7 @@ impl AppView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
+                                    .truncate()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(device.model.clone()),
@@ -1857,8 +2139,7 @@ impl AppView {
                             .pl_4()
                             .text_size(px(11.))
                             .text_color(rgb(FAINT))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
+                            .truncate()
                             .child(device.serial.clone()),
                     )
                     .child(
@@ -2206,14 +2487,9 @@ impl AppView {
             })
             .cloned()
             .collect();
-        let mut grid = div()
-            .flex()
-            .flex_wrap()
-            .gap_1()
-            .mt_2()
-            .max_h(px(216.))
-            .id("app-grid-scroll")
-            .overflow_y_scroll();
+        // No internal scroll / no height cap: the app area expands
+        // to show every app; the center column scrolls as a whole.
+        let mut grid = div().flex().flex_wrap().gap_1().mt_2();
         if filtered.is_empty() {
             grid = grid.child(
                 div()
@@ -2226,6 +2502,7 @@ impl AppView {
         }
         for app in filtered {
             let selected = self.selected_app.as_deref() == Some(app.package.as_str());
+            let running = self.running_packages.contains(&app.package);
             let package = app.package.clone();
             grid = grid.child(
                 div()
@@ -2235,8 +2512,20 @@ impl AppView {
                     .gap_2()
                     .rounded_md()
                     .border_1()
-                    .border_color(rgb(if selected { ACCENT } else { BORDER_SOFT }))
-                    .bg(rgb(if selected { ACCENT_DIM } else { PANEL3 }))
+                    .border_color(rgb(if selected {
+                        ACCENT
+                    } else if running {
+                        0x2c4a3a
+                    } else {
+                        BORDER_SOFT
+                    }))
+                    .bg(rgb(if selected {
+                        ACCENT_DIM
+                    } else if running {
+                        0x1a2620
+                    } else {
+                        PANEL3
+                    }))
                     .px_2()
                     .py_1()
                     .cursor_pointer()
@@ -2248,31 +2537,52 @@ impl AppView {
                         }
                         cx.notify();
                     }))
-                    .child(app_icon(&app.name, app.color, 34., app.icon_path.as_ref()))
+                    .child(
+                        div()
+                            .relative()
+                            .flex_shrink_0()
+                            .child(app_icon(&app.name, app.color, 36., app.icon_path.as_ref()))
+                            .when(running, |d| {
+                                d.child(
+                                    div()
+                                        .absolute()
+                                        .bottom(px(-1.))
+                                        .right(px(-1.))
+                                        .w(px(10.))
+                                        .h(px(10.))
+                                        .rounded_full()
+                                        .border_2()
+                                        .border_color(rgb(PANEL))
+                                        .bg(rgb(GREEN)),
+                                )
+                            }),
+                    )
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .child(
                                 div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
+                                    .truncate()
                                     .text_size(px(12.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .child(app.name.clone()),
                             )
                             .child(
                                 div()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
+                                    .truncate()
                                     .text_size(px(10.))
                                     .text_color(rgb(FAINT))
                                     .child(app.package.clone()),
                             ),
                     )
+                    .when(running, |d| {
+                        d.child(badge("运行中".into(), 0x1c2b23, 0x8fd6ae))
+                    })
                     .when(selected, |d| {
                         d.child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(px(13.))
                                 .text_color(rgb(ACCENT))
                                 .child("✓"),
@@ -2302,6 +2612,7 @@ impl AppView {
                     div()
                         .text_size(px(12.))
                         .text_color(rgb(MUTED))
+                        .truncate()
                         .child(format!("已选 {}  {}", app.name, app.package)),
                 );
         }
@@ -2369,26 +2680,6 @@ impl AppView {
                             .child("卡片只显示图标与状态，不渲染画面"),
                     )
                     .child(div().flex_1())
-                    .child(
-                        base_btn("＋ 新建虚拟屏（默认参数）", BtnVariant::Primary).on_mouse_down(gpui::MouseButton::Left,
-                            cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                                let mut p = Params::virtual_default();
-                                p.borderless = this.cfg.params.borderless;
-                                p.remember_pos = this.cfg.params.remember_pos;
-                                this.new_virtual(p, "默认参数");
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        base_btn("＋ 新建虚拟屏（自定义参数）", BtnVariant::Default).on_mouse_down(gpui::MouseButton::Left,
-                            cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                                let p = this.cfg.params.clone();
-                                this.new_virtual(p, "自定义参数");
-                                cx.notify();
-                            }),
-                        ),
-                    ),
             );
         let mut list = div().px_3().pb_3().flex().flex_col().gap_2();
         if self.cfg.cards.is_empty() {
@@ -2401,7 +2692,7 @@ impl AppView {
                     .py_8()
                     .text_size(px(13.))
                     .text_color(rgb(MUTED))
-                    .child("没有窗口。选中上方 App 启动，或点「新建虚拟屏」。"),
+                    .child("没有窗口。选中上方 App 启动，或用右侧参数「用此参数启动」。"),
             );
         }
         for card in self.cfg.cards.clone() {
@@ -2417,15 +2708,15 @@ impl AppView {
         let p = &card.params;
         let icon_path = card.icon_path.as_ref().map(PathBuf::from);
         let icon = match &card.app_name {
-            Some(name) => app_icon(name, 0x3a4250, 44., icon_path.as_ref()),
+            Some(name) => app_icon(name, 0x3a4250, 48., icon_path.as_ref()),
             None => div()
-                .w(px(44.))
-                .h(px(44.))
+                .w(px(48.))
+                .h(px(48.))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(11.))
+                .rounded(px(12.))
                 .border_1()
                 .border_color(rgb(if card.kind == CardKind::Main {
                     ACCENT
@@ -2437,7 +2728,8 @@ impl AppView {
                 } else {
                     PANEL3
                 }))
-                .text_size(px(20.))
+                .text_size(px(21.))
+                .text_center()
                 .child(if card.kind == CardKind::Main { "▣" } else { "▭" }),
         };
         let id = card.id;
@@ -2448,8 +2740,11 @@ impl AppView {
             .gap_2()
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
+                    .truncate()
                     .child(card.title.clone()),
             )
             .child(
@@ -2512,9 +2807,10 @@ impl AppView {
                     div()
                         .text_size(px(11.5))
                         .text_color(rgb(FAINT))
+                        .truncate()
                         .child(label.to_string()),
                 )
-                .child(div().text_size(px(11.5)).child(value))
+                .child(div().text_size(px(11.5)).truncate().child(value))
         };
         let mut actions = div()
             .flex()
@@ -2642,8 +2938,7 @@ impl AppView {
                             .child(
                                 div()
                                     .mt_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
+                                    .truncate()
                                     .text_size(px(11.))
                                     .text_color(rgb(MUTED))
                                     .child(subline),
@@ -2679,8 +2974,7 @@ impl AppView {
                             .bg(rgb(INSET))
                             .px_2()
                             .py_1()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
+                            .truncate()
                             .text_size(px(10.5))
                             .text_color(rgb(MUTED))
                             .child(format!(
@@ -2724,10 +3018,12 @@ impl AppView {
     // ---------- right column: params ----------
     fn render_params(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let p = self.cfg.params.clone();
+        // Portrait presets; default 1080x1920/320 (window height =
+        // screen height).
         let presets: [(&str, u32, u32, u32, u32, u32); 3] = [
-            ("1080p", 1920, 1080, 240, 60, 8),
-            ("720p", 1280, 720, 160, 60, 4),
-            ("2K", 2560, 1440, 320, 60, 16),
+            ("竖屏1080", 1080, 1920, 320, 60, 8),
+            ("竖屏720", 720, 1280, 240, 60, 4),
+            ("竖屏2K", 1440, 2560, 320, 60, 16),
         ];
         let mut preset_row = div().flex().gap_1();
         for (name, w, h, dpi, fps, bitrate) in presets {
@@ -3117,8 +3413,10 @@ impl AppView {
                                     .bg(rgb(INSET))
                                     .px_2()
                                     .py_1()
+                                    .overflow_hidden()
                                     .text_size(px(10.5))
                                     .text_color(rgb(0xa9c6ea))
+                                    .line_clamp(4)
                                     .child(preview),
                             ),
                     )
@@ -3189,7 +3487,14 @@ impl AppView {
                                 .text_color(rgb(color))
                                 .child(icon),
                         )
-                        .child(div().flex_1().min_w_0().text_color(rgb(color)).child(line.text)),
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_color(rgb(color))
+                                .truncate()
+                                .child(line.text),
+                        ),
                 );
             }
             footer = footer.child(log_area);
@@ -3208,8 +3513,9 @@ impl AppView {
                         .flex()
                         .items_center()
                         .gap_1()
+                        .min_w_0()
                         .child(dot(if self.connected() { GREEN } else { RED }, 8.))
-                        .child(self.status.clone()),
+                        .child(div().truncate().child(self.status.clone())),
                 )
                 .child(
                     div()

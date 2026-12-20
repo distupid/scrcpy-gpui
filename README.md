@@ -79,7 +79,8 @@ src/device.rs               adb 设备/WiFi/无线调试、中文错误解释
 src/apps.rs                 用户 App 列表、名称、图标提取与缓存
 src/scrcpy.rs               运行时解压、参数拼装、子进程管理、版本判断
 src/window_state.rs         Win32 EnumWindows/GetWindowRect/置顶/置前
-src/volume.rs               WASAPI 按 PID 会话音量
+src/volume.rs               WASAPI 按 PID 会话音量（批量枚举，工作线程合并）
+src/display_pin.rs          虚拟屏固定守护（禁止 App 跳回主屏）+ 运行中 App 检测
 src/single_instance.rs      Named Mutex 单实例
 docs/LAYOUT.md              布局还原对照表（配色/尺寸/交互）
 docs/ui-prototype/App.tsx   原型存档（规格，不进 exe）
@@ -131,11 +132,12 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
    名称/图标，图标本地缓存）。
 2. 搜索过滤，单击选中（双击直接启动）；启动方式默认
    **新建虚拟屏**，也可主镜像或指定已有虚拟屏。
-3. 点「在新虚拟屏启动」：以右侧参数（默认
-   `--new-display=1920x1080/240` + 主镜像默认参数 + `--window-borderless`
-   + `--start-app=<package>`）弹出无边框窗口。可同时多个虚拟屏，
+3. 点「在新虚拟屏启动」：以右侧参数（默认竖屏
+   `--new-display=1080x1920/320`，弹出窗口高度 = Windows 屏幕高度、
+   宽度按竖屏比例 + `--window-borderless`
+   + `--start-app=+<package>`）弹出无边框窗口。可同时多个虚拟屏，
    每屏独立进程，卡片上独立停止/重启/复制参数新建/删除/置顶。
-4. 右侧改参数或点预设（720p/1080p/2K），命令预览实时更新，
+4. 右侧改参数或点预设（竖屏720/竖屏1080/竖屏2K），命令预览实时更新，
    「用此参数启动」按当前参数新建虚拟屏。
 5. 顶部全局音量 + 锁定控制全部窗口；底部日志显示每条命令与原始输出，
    点击任意日志行复制。
@@ -155,7 +157,8 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
   （指定已有屏若目标正在运行会明确拒绝并提示改用新建虚拟屏）。
   卡片自带「重启」只复用自己原编码器槽位和原参数。
 - **两路保底参数组合**：第二路在同一设备启动时，只对新卡自动降参——
-  分辨率高度上限 `encoder_max_height = 1080`（宽度等比缩放）、
+  帧面积上限 `1920 × encoder_max_height`（默认 1080，即竖屏
+  1080x1920 与横屏 1920x1080 都不降，超面积才等比缩放）、
   码率上限 `encoder_bitrate_cap_mbps = 8`、帧率上限 60——
   避免两路合计撞手机编解码上限；已运行的第一路不受影响，日志会写明降了什么。
 - **卡片显示占用状态**：每张窗口卡片显示「编码器占用：占用中 x/2 · 参数已锁定 /
@@ -191,3 +194,40 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
 - **文本输入**：自绘输入框支持基本输入/退格，不支持 IME 组词与
   文本选择；中文窗口标题建议在 config.json 中预置或用英文。
 - **恢复会话**：按规格不自动投屏，只恢复卡片/参数/位置。
+
+### 虚拟屏固定：禁止 App 跳回主屏幕
+
+App 在 new-display 里跳回主屏，常见原因是复用了主屏上已有的任务、
+App 自行以无 launch-display 方式重拉起、输入法/权限弹窗默认落到
+display 0。Android 没有给 shell「把任务锁死在某块屏」的 API，本程序
+把 shell 权限下能用的手段叠满（`src/display_pin.rs`）：
+
+1. **出生即固定**：虚拟屏启动 App 用 `--start-app=+<package>`
+   （先 force-stop 再启动），杜绝复用主屏旧任务；加
+   `--display-ime-policy=local` 让输入法留在虚拟屏；不加
+   `--no-vd-destroy-content`，关闭虚拟屏时其 App 被销毁而不是
+   被系统搬回主屏。
+2. **识别虚拟屏 id**：启动前快照 `dumpsys activity displays`，
+   启动后差分出新建的 display id 并绑定到该窗口卡片，日志会报
+   「已固定 … 到虚拟屏 display N」。
+3. **守护拉回**：每约 2 秒后台轮询 `dumpsys activity activities`
+   解析该 App 任务实际所在 display；一旦发现跳到主屏（display 0）
+   或其他屏，立即按强到弱拉回：`cmd activity move-task-to-display`
+   / `am task move-to-display`（ROM 支持时）→
+   `am start --display <id> -n <launcher 组件>`（组件由
+   `cmd package resolve-activity` 解析，shell 下始终可用）→
+   `monkey --display`。拉回动作与结果都写日志。
+4. **局限（实话）**：这是应用层守护，不是系统硬锁。App 若显式以
+   NEW_TASK 且不带 launch display 拉起新 Activity，或 ROM 在焦点
+   变化时搬任务，可能在主屏闪现一个守护周期（约 2 秒）后被拉回；
+   真正的硬锁需要系统/Root 级常驻组件，shell 权限做不到。
+
+其他本轮改进：用户 App 列表中正在运行的 App 显示绿点 +「运行中」
+徽标（`ps -A` 后台约 3 秒刷新）；App 区域无内部滚动、高度随内容
+完整展开全部 App（中间列整体滚动，窗口卡片区在下方）；默认参数
+竖屏 1080x1920 / DPI 320、弹出窗口高度 = 屏幕高度（旧横屏默认
+1920x1080/240 的存量配置会自动迁移，自定义参数不动）；全局音量
+改走后台工作线程合并 + 单次 WASAPI 枚举，滑杆不再卡 UI；图标
+Cover 裁剪居中、按钮/徽标不收缩不换行、长文本省略号截断不穿透
+容器；窗口管理区的「新建虚拟屏（默认参数）/（自定义参数）」两个
+按钮已删除，新建入口统一为右侧参数区「用此参数启动」与 App 区启动。

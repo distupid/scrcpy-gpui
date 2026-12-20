@@ -37,9 +37,11 @@ pub struct Params {
 impl Default for Params {
     fn default() -> Self {
         Self {
-            res_w: 1920,
-            res_h: 1080,
-            dpi: 240,
+            // Portrait by default: window height = screen height,
+            // 1080x1920 @ 320dpi (user-specified default).
+            res_w: 1080,
+            res_h: 1920,
+            dpi: 320,
             fps: 60,
             bitrate_mbps: 8,
             codec: "h264".into(),
@@ -127,9 +129,9 @@ impl Default for WindowCard {
             pinned: false,
             borderless: true,
             x: 700,
-            y: 80,
-            w: 1280,
-            h: 720,
+            y: 0,
+            w: 540,
+            h: 960,
             maximized: false,
             encoder_queued: false,
         }
@@ -162,7 +164,9 @@ pub struct AppConfig {
     /// Per-session video bitrate cap (Mbps) applied to a newly starting
     /// session while two sessions share one device (safe two-stream combo).
     pub encoder_bitrate_cap_mbps: u32,
-    /// Per-session height cap (px) for the same safe two-stream combo.
+    /// Reference height (px) for the safe two-stream pixel budget:
+    /// a new session's frame area is capped at 1920 * this value, so
+    /// portrait 1080x1920 passes untouched at the default 1080.
     pub encoder_max_height: u32,
 }
 

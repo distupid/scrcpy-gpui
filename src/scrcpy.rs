@@ -126,6 +126,12 @@ pub fn build_args(card: &WindowCard, version: Option<ScrcpyVersion>) -> Vec<Stri
     let mut args: Vec<String> = vec!["-s".into(), card.serial.clone()];
     if card.kind == CardKind::Virtual {
         args.push(format!("--new-display={}x{}/{}", p.res_w, p.res_h, p.dpi));
+        // Pin to the virtual display: IME stays local instead of
+        // popping on the main display. Deliberately no
+        // --no-vd-destroy-content: default destroy-content means
+        // closing the display destroys its apps rather than moving
+        // them to the main display. See display_pin.rs.
+        args.push("--display-ime-policy=local".into());
     }
     args.push(format!("--video-codec={}", p.codec));
     args.push(format!("--max-fps={}", p.fps));
@@ -168,7 +174,15 @@ pub fn build_args(card: &WindowCard, version: Option<ScrcpyVersion>) -> Vec<Stri
     args.push(format!("--window-title={title}"));
     if let Some(pkg) = &card.package {
         if version.map(|v| v.supports_new_display()).unwrap_or(false) {
-            args.push(format!("--start-app={pkg}"));
+            if card.kind == CardKind::Virtual {
+                // '+' force-stops first: a stale task on the main
+                // display is the #1 cause of "app jumps back to the
+                // phone screen". Fresh task is born on the virtual
+                // display and the display_pin guard keeps it there.
+                args.push(format!("--start-app=+{pkg}"));
+            } else {
+                args.push(format!("--start-app={pkg}"));
+            }
         }
     }
     args
