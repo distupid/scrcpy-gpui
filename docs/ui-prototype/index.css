@@ -1,0 +1,100 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --bg: #14161a;
+  --titlebar: #1b1e24;
+  --panel: #1e2127;
+  --panel-2: #23272f;
+  --panel-3: #191c21;
+  --inset: #15181d;
+  --border: #30363f;
+  --border-soft: #282d36;
+  --text: #e6e9ee;
+  --muted: #9aa3b0;
+  --faint: #6e7785;
+  --accent: #4f9cf9;
+  --accent-dim: #1d3552;
+  --green: #3fb97c;
+  --amber: #e0a63c;
+  --red: #e05d5d;
+}
+
+html, body {
+  background: var(--bg);
+  color: var(--text);
+  font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+  font-size: 13px;
+}
+
+.mono {
+  font-family: Consolas, "Cascadia Mono", "JetBrains Mono", ui-monospace, monospace;
+}
+
+input[type="range"] {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 4px;
+  border-radius: 2px;
+  background: #343b46;
+  outline: none;
+  cursor: pointer;
+}
+input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #d7dde6;
+  border: 2px solid #4a5361;
+  cursor: pointer;
+}
+input[type="range"]::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: #d7dde6;
+  border: 2px solid #4a5361;
+  cursor: pointer;
+}
+input[type="range"]:disabled {
+  cursor: not-allowed;
+  opacity: 0.45;
+}
+input[type="range"]:disabled::-webkit-slider-thumb { cursor: not-allowed; }
+input[type="range"].vol-locked {
+  background: linear-gradient(90deg, var(--accent) var(--fill, 70%), #2b4a73 var(--fill, 70%));
+  box-shadow: 0 0 0 1px rgba(79,156,249,.45), 0 0 10px rgba(79,156,249,.35);
+}
+input[type="range"].vol-locked::-webkit-slider-thumb {
+  background: #fff;
+  border-color: var(--accent);
+}
+
+select, input[type="text"], input[type="number"] {
+  background: var(--inset);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--text);
+  outline: none;
+}
+select:focus, input[type="text"]:focus, input[type="number"]:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px rgba(79,156,249,.4);
+}
+select option { background: #23272f; }
+
+*::-webkit-scrollbar { width: 10px; height: 10px; }
+*::-webkit-scrollbar-track { background: transparent; }
+*::-webkit-scrollbar-thumb { background: #343b46; border-radius: 5px; border: 2px solid var(--panel); }
+*::-webkit-scrollbar-thumb:hover { background: #454f5e; }
+
+@keyframes pulse-dot {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(63,185,124,.55); }
+  50% { box-shadow: 0 0 0 4px rgba(63,185,124,0); }
+}
+.dot-live { animation: pulse-dot 2s infinite; }
+
+/* 无实时预览：不渲染投屏画面，降低 GPU 消耗；仅 App 图标与状态文字 */

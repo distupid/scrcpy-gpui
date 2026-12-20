@@ -1,0 +1,8 @@
+/target
+# Official scrcpy/adb binaries are fetched by scripts/fetch-assets.ps1
+# (and by CI); do not commit them.
+assets/*.exe
+assets/*.dll
+assets/scrcpy-server
+assets/LICENSE.txt
+config.json

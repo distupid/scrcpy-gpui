@@ -1,0 +1,44 @@
+[package]
+name = "scrcpy-gpui"
+version = "0.1.0"
+edition = "2021"
+description = "Scrcpy GPUI Manager - Rust + GPUI + scrcpy/adb Windows single-file tool"
+license = "Apache-2.0"
+
+[[bin]]
+name = "scrcpy-gpui"
+path = "src/main.rs"
+
+[dependencies]
+# GPUI from the Zed repository, pinned to a concrete revision.
+# Rev verified via `git ls-remote https://github.com/zed-industries/zed HEAD`
+# on 2026-12-20. gpui_platform::application() is the current entry point
+# (Application::new() was removed when platform code was split out).
+# If you bump this rev, bump gpui and gpui_platform together and re-check
+# the API surface used in src/app.rs / src/main.rs.
+gpui = { git = "https://github.com/zed-industries/zed", rev = "ea378e1a69fad0984c8507b5dfa1f3e126348d6c" }
+gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "ea378e1a69fad0984c8507b5dfa1f3e126348d6c" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+# Reading launcher PNGs out of pulled APKs (zip containers) for the icon cache.
+zip = { version = "2", default-features = false, features = ["deflate"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+    "Win32_System_Com",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+] }
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

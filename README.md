@@ -1,0 +1,169 @@
+# Scrcpy GPUI Manager
+
+Rust + GPUI + scrcpy/adb 的 Windows 10/11 x64 单文件 exe：多设备管理、
+用户 App 获取与启动、主镜像与多个 `new-display` 虚拟屏、无边框弹出、
+窗口位置记忆、WASAPI 全局音量锁定。无黑框（`windows_subsystem = "windows"`），
+scrcpy/adb/DLL 内嵌 exe，首次运行静默解压到
+`%LOCALAPPDATA%\ScrcpyGpuiManager\runtime\`。
+
+> UI 规格说明：任务描述的 `ui-prototype.html` 不在上传包中，包内是
+> React 版原型 `App.tsx`（1259 行）+ `index.css`（100 行），已原样存档在
+> `docs/ui-prototype/`，仅作规格，不嵌入 exe、不在运行时打开。正式 UI
+> 全部用 GPUI 原生绘制还原，不用 WebView/Tauri/egui。
+
+## 1. 布局还原对照表
+
+完整对照（配色 hex、尺寸密度、交互）见 [docs/LAYOUT.md](docs/LAYOUT.md)。摘要：
+
+| App.tsx 区域 | GPUI 组件 / 文件 |
+|---|---|
+| 顶栏：logo、标题、单实例徽标、全局音量+锁定、恢复会话、全部停止 | `src/app.rs::render_header`，分段式滑杆 `slider()` |
+| 左栏 232px：USB/WiFi 页签、设备卡、刷新、WiFi 连接/无线调试、指定设备盒、会话统计 | `render_left` / `render_usb_tab` / `render_wifi_tab` |
+| 中间上：用户 App（可折叠、搜索、启动方式三段、图标网格、已选+启动） | `render_apps`，单击选中/双击启动 |
+| 中间下：窗口管理卡片（徽标、PID、参数格、命令行、窗口音量、操作行） | `render_cards` / `render_card`，只显示图标+状态，无实时预览 |
+| 右栏 284px：预设、无边框紫块、分辨率/DPI/帧率/码率、编码、音频、标题、五项开关、命令预览、用此参数启动 | `render_params`，`toggle()` 34×18 自绘开关 |
+| 底部：矮日志区（可折叠、点击复制）+ 状态栏 | `render_footer` |
+| 无边框弹出窗口（原型模拟层） | 真实 scrcpy `--window-borderless` 原生窗口；位置/置顶由 `src/window_state.rs` Win32 跟踪 |
+| 配色/字体/圆角 | index.css 变量 → app.rs 顶部常量（bg #14161a、panel #1e2127、accent #4f9cf9 等） |
+
+GPUI 无原生 select/range/text input：下拉用点击循环按钮、滑杆用 20 段
+点击定位（视觉同轨+填充+滑块）、文本框自绘并处理键盘输入，尺寸配色按原型。
+
+## 2. 方案简述与完整项目
+
+- **GPUI 还原布局**：单个 `AppView` Entity，`div` flex 三栏
+  （232 / flex-1 / 284），各栏独立滚动；状态集中在 AppView，后台线程
+  （adb/scrcpy 命令、图标提取）经 mpsc 回报，500ms tick 刷新进程状态、
+  窗口矩形与锁定音量。GPUI 锁定 Zed 仓库 git rev
+  `ea378e1a69fad0984c8507b5dfa1f3e126348d6c`（2026-12-20 以
+  `git ls-remote` 核实为当时 HEAD），入口用新版
+  `gpui_platform::application()`（旧 `Application::new()` 已被上游移除）。
+- **单文件内嵌**：`build.rs` 把 `assets/` 全部文件以 `include_bytes!`
+  生成静态表，首次运行解压到 `%LOCALAPPDATA%\ScrcpyGpuiManager\runtime\`
+  （文件大小变化时重新解压，覆盖升级）。assets 为空时构建仍成功，
+  启动日志明确报错并回退到 exe 同目录/PATH 的 scrcpy/adb，不伪造二进制。
+- **App 图标**：包名 `pm list packages -3`；应用名
+  `scrcpy --list-apps`（≥3.0，真实本地化名称）；图标 `pm path` →
+  `adb pull` APK → 解 zip 提取最大 `ic_launcher` 位图，缓存到
+  `%LOCALAPPDATA%\ScrcpyGpuiManager\icons\<serial>\`，命中缓存不重拉；
+  自适应图标（纯 XML）无位图时保留原型首字母彩色占位。
+- **无边框**：虚拟屏默认 `--window-borderless`（右侧可关）。无标题栏
+  操作：移动 Alt+左键拖动（scrcpy 原生）、缩放拖边缘、全屏 Alt+f、
+  关闭 Alt+Shift+q 或卡片「停止」；置顶/置前走 Win32
+  `SetWindowPos(HWND_TOPMOST)`/`SetForegroundWindow`。
+  悬浮工具条开关保留在参数中，实际操作由卡片按钮承担（不叠加自绘
+  Win32 工具条窗口，避免与 scrcpy 窗口抢焦点）。
+- **音量锁定**：WASAPI 按 PID 匹配音频会话
+  （`IAudioSessionManager2` → `IAudioSessionControl2::GetProcessId` →
+  `ISimpleAudioVolume::SetMasterVolume`，与系统音量合成器同一机制）。
+  锁定开：全部已运行/新启动/重启窗口强制同步全局音量，卡片滑杆禁用，
+  tick 周期重试（会话在出声后才出现）；锁定关：各卡片独立调。
+- **单实例**：Named Mutex `Local\ScrcpyGpuiManager.SingleInstance`，
+  重复启动按标题找已有窗口恢复并置前，然后退出。
+- **配置**：`config.json` 优先 exe 同目录，无写权限回退
+  `%APPDATA%\ScrcpyGpuiManager\`；保存指定设备、参数、窗口卡片与位置、
+  主窗口 bounds、音量与锁定。一键恢复只重建卡片与参数，不自动投屏。
+- **子进程**：`CREATE_NO_WINDOW` 隐藏启动，stdout/stderr 逐行进日志，
+  tick 回收已退出进程并同步卡片状态；退出杀全部 scrcpy 并
+  `adb kill-server`。错误中文提示 + 原始日志（点击日志行复制）。
+
+### 文件清单
+
+```
+Cargo.toml                  依赖与 release profile（opt3/lto/codegen1/strip/abort）
+build.rs                    assets/ 内嵌生成
+src/main.rs                 入口：单实例、运行时解压、GPUI 窗口、退出清理
+src/app.rs                  全部 GPUI UI 与状态机（对照原型布局）
+src/config.rs               config.json 类型与路径策略
+src/device.rs               adb 设备/WiFi/无线调试、中文错误解释
+src/apps.rs                 用户 App 列表、名称、图标提取与缓存
+src/scrcpy.rs               运行时解压、参数拼装、子进程管理、版本判断
+src/window_state.rs         Win32 EnumWindows/GetWindowRect/置顶/置前
+src/volume.rs               WASAPI 按 PID 会话音量
+src/single_instance.rs      Named Mutex 单实例
+docs/LAYOUT.md              布局还原对照表（配色/尺寸/交互）
+docs/ui-prototype/App.tsx   原型存档（规格，不进 exe）
+docs/ui-prototype/index.css 原型存档（规格，不进 exe）
+assets/                     官方 scrcpy/adb 二进制（见 assets/README.md）
+scripts/fetch-assets.ps1    官方下载 + SHA256 校验 + 放入 assets/
+.github/workflows/build.yml GitHub Actions 构建并上传单文件 exe
+```
+
+### GitHub Actions
+
+`.github/workflows/build.yml`：windows-latest → 安装 stable Rust MSVC →
+rust-cache 缓存 → `scripts/fetch-assets.ps1` 下载官方 scrcpy 并校验
+SHA256（二进制不提交 git，`.gitignore` 已排除）→
+`cargo build --release --target x86_64-pc-windows-msvc` →
+上传 `scrcpy-gpui.exe` artifact。本地构建同理：先跑
+`pwsh scripts/fetch-assets.ps1`（或直接用仓库里已放好的 assets/），
+再 `cargo build --release`。首次构建成功后建议提交 `Cargo.lock`
+并在 workflow 加 `--locked`。
+
+### 内嵌二进制来源
+
+官方 Genymobile/scrcpy **v5.1** win64 包，2026-12-20 下载，
+zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
+与官方 `SHA256SUMS.txt` 一致。详见 [assets/README.md](assets/README.md)。
+
+## 3. 使用说明
+
+### USB
+
+1. 手机开启开发者选项与 USB 调试，USB 连接电脑，手机上点「允许」。
+2. 左栏 USB 页签点「刷新设备列表」，单击设备设为**指定设备**
+   （未授权设备会显示琥珀提示）。后续所有命令都带 `-s <serial>`。
+3. 主镜像：App 区选「主镜像」启动方式后启动 App，或在窗口卡片上操作；
+   默认参数 `--video-codec=h264 --max-fps=60 --video-bit-rate=8M
+   --audio-codec=opus --stay-awake`。
+
+### WiFi
+
+- 已知 IP：WiFi 页签填 `IP:5555` 点「连接」；「断开」执行
+  `adb disconnect`。
+- 一键无线调试：先 USB 连接已授权设备，点「一键开启无线调试」，
+  程序执行 `adb -s <serial> tcpip 5555`，自动读取手机 wlan0 IP 并
+  `adb connect`，之后可拔线。连接成功自动设为指定设备。
+
+### 获取 App 并在虚拟屏启动
+
+1. 指定设备后点「获取该设备用户 App」（`pm list packages -3` +
+   名称/图标，图标本地缓存）。
+2. 搜索过滤，单击选中（双击直接启动）；启动方式默认
+   **新建虚拟屏**，也可主镜像或指定已有虚拟屏。
+3. 点「在新虚拟屏启动」：以右侧参数（默认
+   `--new-display=1920x1080/240` + 主镜像默认参数 + `--window-borderless`
+   + `--start-app=<package>`）弹出无边框窗口。可同时多个虚拟屏，
+   每屏独立进程，卡片上独立停止/重启/复制参数新建/删除/置顶。
+4. 右侧改参数或点预设（720p/1080p/2K），命令预览实时更新，
+   「用此参数启动」按当前参数新建虚拟屏。
+5. 顶部全局音量 + 锁定控制全部窗口；底部日志显示每条命令与原始输出，
+   点击任意日志行复制。
+
+## 4. 已知限制与最低 scrcpy 版本
+
+- **最低 scrcpy 3.0**：`--new-display` 与 `--start-app` 都是
+  **scrcpy 3.0** 引入（2.0 引入的是音频转发）。内嵌官方 v5.1 满足。
+  若运行时 scrcpy < 3.0：虚拟屏启动会被明确拒绝并中文提示；
+  主镜像启动 App 降级为 `adb shell monkey -p <package> -c
+  android.intent.category.LAUNCHER 1`（指定 display 的 monkey 在
+  部分 ROM 上不生效，故虚拟屏不做此降级）。
+- **GPUI 版本漂移**：GPUI pre-1.0 且 API 变动频繁；本项目锁定上述
+  git rev，但**未在 Windows 上实际编译验证**（开发环境为 Linux，
+  无 Windows 工具链）。首次在 Windows/CI 构建若报 GPUI API 错误，
+  优先核对 `src/app.rs`/`src/main.rs` 与该 rev 的 examples，
+  或把 rev 换成你验证过的提交（gpui 与 gpui_platform 必须同 rev）。
+- **图标**：自适应图标（XML 前景/背景）、split APK 资源、加固包可能
+  提取不到位图，显示首字母占位；首次获取图标需逐个 pull APK，
+  App 多时较慢（后台进行，不阻塞 UI，之后走缓存）。
+- **音量**：WASAPI 会话在 scrcpy 实际出声后才出现，锁定同步靠
+  tick 重试，刚启动的几秒内可能短暂不同步；`--no-audio` 的窗口
+  无会话可调。
+- **窗口跟踪**：按 PID 匹配 scrcpy 窗口（同 PID 多窗口取最大者），
+  标题仅作回退；最小化窗口的矩形可能不准，恢复位置以最后一次
+  正常矩形为准。
+- **悬浮工具条**：参数开关保留，但未实现 Win32 叠加工具条窗口；
+  无边框窗口的置顶/最小化/关闭用卡片按钮与 scrcpy 快捷键完成。
+- **文本输入**：自绘输入框支持基本输入/退格，不支持 IME 组词与
+  文本选择；中文窗口标题建议在 config.json 中预置或用英文。
+- **恢复会话**：按规格不自动投屏，只恢复卡片/参数/位置。
