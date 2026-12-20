@@ -10,7 +10,9 @@ use std::path::PathBuf;
 pub const APP_NAME: &str = "ScrcpyGpuiManager";
 pub const APP_TITLE: &str = "Scrcpy GPUI Manager";
 
-/// Right-hand new-display parameter form (mirrors `Params` in the prototype).
+/// Default launch parameters. There is no parameter-settings UI:
+/// edit `params` in config.json to change them (defaults are the
+/// portrait 1080x1920/320, window height = screen height).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Params {

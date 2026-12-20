@@ -17,22 +17,18 @@ scrcpy/adb/DLL 内嵌 exe，首次运行静默解压到
 
 | App.tsx 区域 | GPUI 组件 / 文件 |
 |---|---|
-| 顶栏：logo、标题、N个App运行中徽标、全局音量+锁定、全部停止 | `src/app.rs::render_header`，分段式滑杆 `slider()` |
+| 顶栏：logo、标题、N个App运行中徽标、全局音量+锁定（可拖动滑杆）、恢复会话、纯文本、全部停止 | `src/app.rs::render_header`，分段式滑杆 `slider()` |
 | 左栏 232px：USB/WiFi 页签、设备卡、刷新、WiFi 连接/无线调试、指定设备盒 | `render_left` / `render_usb_tab` / `render_wifi_tab` |
 | 中间：已安装的App（搜索、状态图例、放大条目卡片） | `render_apps` / `render_app_cell`，单击选中/双击新虚拟屏启动，每条目带状态徽标与动作行 |
-| 底部标签页「投屏窗口」：窗口管理卡片（徽标、PID、参数格、命令行、窗口音量、操作行） | `render_cards` / `render_card`，只显示图标+状态，无实时预览 |
-| 右栏 284px：默认参数摘要（参数芯片+命令预览+修改默认参数），展开为完整编辑器（预设/分辨率/DPI/帧率/码率/编码/音频/标题/开关/用此参数启动） | `render_params` / `render_params_editor`，`toggle()` 34×18 自绘开关 |
-| 底部：向上折叠标签页（日志/投屏窗口/会话，展开高度=窗口 1/3）+ 状态栏 | `render_footer`，日志行点击复制 |
+| 底部：仅日志，向上折叠展开高度=窗口 1/3 + 状态栏（投屏窗口/编码器/音量统计） | `render_footer`，日志行点击复制；纯文本保存窗口 `TextSaveView` |
 | 无边框弹出窗口（原型模拟层） | 真实 scrcpy `--window-borderless` 原生窗口；位置/置顶由 `src/window_state.rs` Win32 跟踪 |
 | 配色/字体/圆角 | index.css 变量 → app.rs 顶部常量（bg #14161a、panel #1e2127、accent #4f9cf9 等） |
 
-GPUI 无原生 select/range/text input：下拉用点击循环按钮、滑杆用 20 段
-点击定位（视觉同轨+填充+滑块）、文本框自绘并处理键盘输入，尺寸配色按原型。
+GPUI 无原生 range/text input：滑杆用 20 段定位 + 按住拖动跨段更新（滑块按值定位）、文本框自绘并处理键盘输入，尺寸配色按原型。
 
 ## 2. 方案简述与完整项目
 
-- **GPUI 还原布局**：单个 `AppView` Entity，`div` flex 三栏
-  （232 / flex-1 / 284），各栏独立滚动；状态集中在 AppView，后台线程
+- **GPUI 还原布局**：单个 `AppView` Entity，`div` flex 两栏（232 / flex-1），各栏独立滚动；状态集中在 AppView，后台线程
   （adb/scrcpy 命令、图标提取）经 mpsc 回报，500ms tick 刷新进程状态、
   窗口矩形与锁定音量。GPUI 锁定 Zed 仓库 git rev
   `ea378e1a69fad0984c8507b5dfa1f3e126348d6c`（2026-12-20 以
@@ -47,17 +43,16 @@ GPUI 无原生 select/range/text input：下拉用点击循环按钮、滑杆用
   `adb pull` APK → 解 zip 提取最大 `ic_launcher` 位图，缓存到
   `%LOCALAPPDATA%\ScrcpyGpuiManager\icons\<serial>\`，命中缓存不重拉；
   自适应图标（纯 XML）无位图时保留原型首字母彩色占位。
-- **无边框**：虚拟屏默认 `--window-borderless`（右侧可关）。无标题栏
+- **无边框**：虚拟屏与主屏幕镜像都带 `--window-borderless`（去掉
+  Windows 标题栏，`params.borderless` 在 config.json 可改）。无标题栏
   操作：移动 Alt+左键拖动（scrcpy 原生）、缩放拖边缘、全屏 Alt+f、
-  关闭 Alt+Shift+q 或卡片「停止」；置顶/置前走 Win32
-  `SetWindowPos(HWND_TOPMOST)`/`SetForegroundWindow`。
-  悬浮工具条开关保留在参数中，实际操作由卡片按钮承担（不叠加自绘
-  Win32 工具条窗口，避免与 scrcpy 窗口抢焦点）。
+  关闭 Alt+Shift+q 或条目「终止」/顶栏「全部停止」。
 - **音量锁定**：WASAPI 按 PID 匹配音频会话
   （`IAudioSessionManager2` → `IAudioSessionControl2::GetProcessId` →
   `ISimpleAudioVolume::SetMasterVolume`，与系统音量合成器同一机制）。
-  锁定开：全部已运行/新启动/重启窗口强制同步全局音量，卡片滑杆禁用，
-  tick 周期重试（会话在出声后才出现）；锁定关：各卡片独立调。
+  锁定开：全部已运行/新启动/重启窗口强制同步全局音量，tick 周期
+  重试（会话在出声后才出现）；滑杆小圆点可按住拖动，拖动实时
+  更新并异步应用。
 - **单实例**：Named Mutex `Local\ScrcpyGpuiManager.SingleInstance`，
   重复启动按标题找已有窗口恢复并置前，然后退出。
 - **配置**：`config.json` 优先 exe 同目录，无写权限回退
@@ -114,8 +109,8 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
 1. 手机开启开发者选项与 USB 调试，USB 连接电脑，手机上点「允许」。
 2. 左栏 USB 页签点「刷新设备列表」，单击设备设为**指定设备**
    （未授权设备会显示琥珀提示）。后续所有命令都带 `-s <serial>`。
-3. App 条目点「主屏幕启动」把 App 拉到手机主屏（`am start --display 0`）；
-   投屏窗口在底部「投屏窗口」标签管理。
+3. App 条目点「主屏幕」：先启动主屏幕镜像窗口（无边框），再把
+   App 打开到手机主屏（`am start --display 0`）。
 
 ### WiFi
 
@@ -131,18 +126,21 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
    名称/图标，图标本地缓存）。
 2. 搜索过滤，单击选中（双击新虚拟屏启动）。每条目显示状态徽标
    （未运行/主屏运行中/虚拟屏运行中·display N/排队等待编码器/运行中·后台）
-   与动作行：新虚拟屏、主屏幕启动、重启、终止（终止=`am force-stop`
+   与动作行：虚拟屏、主屏幕、重启、终止（终止=`am force-stop`
    并停止其投屏窗口释放编码器；重启复用原窗口锁定参数或原屏重拉）。
-3. 点「▶ 新虚拟屏」：以右侧默认参数（默认竖屏
+3. 点「▶ 虚拟屏」：新建虚拟屏幕启动 App，以默认参数（默认竖屏
    `--new-display=1080x1920/320`，弹出窗口高度 = Windows 屏幕高度、
    宽度按竖屏比例 + `--window-borderless`
    + `--start-app=+<package>`）弹出无边框窗口。可同时多个虚拟屏，
-   每屏独立进程，底部「投屏窗口」标签卡片上独立停止/重启/复制参数新建/删除/置顶。
-4. 右侧「修改默认参数」展开编辑器改参数或点预设（竖屏720/竖屏1080/竖屏2K），
-   命令预览实时更新，「用此参数启动」按当前参数新建虚拟屏。
-5. 顶部全局音量 + 锁定控制全部窗口；底部标签页向上展开为窗口高度 1/3
-   （日志/投屏窗口/会话），日志显示每条命令与原始输出，点击任意日志行复制；
-   恢复上次会话在「会话」标签。
+   每屏独立进程；条目「终止」停止其投屏窗口并释放编码器。
+4. 默认参数没有设置 UI：改 `config.json` 的 `params`（分辨率/DPI/
+   帧率/码率/编码/音频/无边框等），重启生效；代码内固定默认竖屏
+   1080x1920/320、窗口高=屏幕高。
+5. 顶部全局音量（可拖动）+ 锁定控制全部窗口；「恢复会话」在顶栏；
+   底部仅日志，向上展开为窗口高度 1/3，点击任意日志行复制。
+   「📝 纯文本」（顶栏）或日志区「纯文本保存」弹出纯文本窗口：
+   预填当前日志、可编辑，「保存」写
+   `scrcpy-gpui-text-<HHMMSS>.txt` 到 config.json 同目录。
 
 ### 编码器占用锁定（保底两路视频播放）
 
@@ -233,3 +231,10 @@ App 区域无内部滚动、高度随内容完整展开全部 App（中间列整
 Cover 裁剪居中、按钮/徽标不收缩不换行、长文本省略号截断不穿透
 容器；旧布局残留的死代码（启动方式/折叠字段、单窗口音量函数等）已删除，
 `cargo check` 零警告。
+
+第四轮（用户 v3 HTML）：底部只保留日志（删「投屏窗口」「会话」标签，
+统计并入状态栏、恢复会话移顶栏）；删除全部默认参数设置 UI 与对应
+死代码（参数改 config.json）；App 条目等间距网格、运行中的排前面；
+「虚拟屏」=新建虚拟屏启动、「主屏幕」=先启动无边框主镜像再打开
+App；音量滑杆小圆点按值定位且可拖动；新增纯文本保存窗口。
+`cargo check --target x86_64-pc-windows-msvc --tests` 零警告。

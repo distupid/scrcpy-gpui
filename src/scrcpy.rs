@@ -155,7 +155,9 @@ pub fn build_args(card: &WindowCard, version: Option<ScrcpyVersion>) -> Vec<Stri
     if p.no_control {
         args.push("--no-control".into());
     }
-    if card.kind == CardKind::Virtual && card.borderless {
+    // Borderless for both virtual displays and the main-screen
+    // mirror (no Windows title bar on either).
+    if card.borderless {
         args.push("--window-borderless".into());
     }
     if p.remember_pos && card.w > 0 && card.h > 0 {
@@ -190,27 +192,6 @@ pub fn command_preview(card: &WindowCard, version: Option<ScrcpyVersion>) -> Str
     format!("scrcpy {}", build_args(card, version).join(" "))
 }
 
-/// Preview for the right-hand parameter form (virtual display + selected app).
-pub fn params_preview(
-    serial: &str,
-    p: &Params,
-    package: Option<&str>,
-    version: Option<ScrcpyVersion>,
-) -> String {
-    let mut card = WindowCard {
-        kind: CardKind::Virtual,
-        title: p.title.clone(),
-        serial: serial.to_string(),
-        package: package.map(|s| s.to_string()),
-        params: p.clone(),
-        borderless: p.borderless,
-        w: 0,
-        h: 0,
-        ..WindowCard::default()
-    };
-    card.params.remember_pos = false;
-    command_preview(&card, version)
-}
 
 pub struct RunningProcess {
     pub child: Child,

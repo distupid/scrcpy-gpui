@@ -1,12 +1,11 @@
 //! Tracking scrcpy windows on the Windows desktop via Win32
 //! `EnumWindows` + `GetWindowRect`, matched by owning PID (fallback:
-//! window title). Used to remember popup position/size, apply pin
-//! (always-on-top) live, and bring a window to front.
+//! window title). Used to remember popup position/size.
 //!
 //! Borderless scrcpy windows (`--window-borderless`) have no title bar:
 //! move with Alt+drag (scrcpy native), resize by dragging edges,
 //! fullscreen with Alt+f / double-click title area equivalents, close
-//! with Alt+Shift+q or from the card's 停止 button. See README.
+//! with Alt+Shift+q or 终止/全部停止. See README.
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WindowRect {
@@ -24,10 +23,8 @@ mod imp {
     use windows::core::BOOL;
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, SetForegroundWindow,
-        SetWindowPos, ShowWindow, HWND_NOTOPMOST, HWND_TOPMOST, SW_RESTORE, SWP_NOMOVE,
-        SWP_NOSIZE,
+        EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+        GetWindowThreadProcessId, IsWindowVisible, IsZoomed,
     };
 
     struct Search {
@@ -101,60 +98,18 @@ mod imp {
         snap.by_title.get(title).map(|(_, r)| *r)
     }
 
-    fn hwnd_for(pid: u32) -> Option<HWND> {
-        snapshot()
-            .by_pid
-            .get(&pid)
-            .map(|(h, _)| HWND(*h as *mut core::ffi::c_void))
-    }
-
-    pub fn set_topmost(pid: u32, topmost: bool) -> bool {
-        let Some(hwnd) = hwnd_for(pid) else { return false };
-        unsafe {
-            SetWindowPos(
-                hwnd,
-                Some(if topmost { HWND_TOPMOST } else { HWND_NOTOPMOST }),
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE,
-            )
-            .is_ok()
-        }
-    }
-
     pub fn screen_height() -> i32 {
         use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CYSCREEN};
         unsafe { GetSystemMetrics(SM_CYSCREEN) }
     }
-
-    pub fn bring_to_front(pid: u32) -> bool {
-        let Some(hwnd) = hwnd_for(pid) else { return false };
-        unsafe {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            }
-            let _ = BringWindowToTop(hwnd);
-            SetForegroundWindow(hwnd).as_bool()
-        }
-    }
 }
 
 #[cfg(windows)]
-pub use imp::{bring_to_front, rect_for_pid_or_title, screen_height, set_topmost};
+pub use imp::{rect_for_pid_or_title, screen_height};
 
 #[cfg(not(windows))]
 pub fn rect_for_pid_or_title(_pid: Option<u32>, _title: &str) -> Option<WindowRect> {
     None
-}
-#[cfg(not(windows))]
-pub fn set_topmost(_pid: u32, _topmost: bool) -> bool {
-    false
-}
-#[cfg(not(windows))]
-pub fn bring_to_front(_pid: u32) -> bool {
-    false
 }
 #[cfg(not(windows))]
 pub fn screen_height() -> i32 {
