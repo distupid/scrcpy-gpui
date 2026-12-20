@@ -105,6 +105,10 @@ pub struct WindowCard {
     pub w: i32,
     pub h: i32,
     pub maximized: bool,
+    /// Waiting for a free hardware-encoder slot on its device (see
+    /// `encoder_limit`). Persisted so a queued card stays visibly queued;
+    /// it is only auto-started when a slot frees during this session.
+    pub encoder_queued: bool,
 }
 
 impl Default for WindowCard {
@@ -127,6 +131,7 @@ impl Default for WindowCard {
             w: 1280,
             h: 720,
             maximized: false,
+            encoder_queued: false,
         }
     }
 }
@@ -150,6 +155,15 @@ pub struct AppConfig {
     pub main_y: Option<f32>,
     pub main_w: f32,
     pub main_h: f32,
+    /// Max concurrent scrcpy encoder sessions per device. Default 2 is the
+    /// guaranteed floor: two virtual displays, each playing a video app.
+    /// The 3rd+ session queues instead of preempting a running one.
+    pub encoder_limit: u32,
+    /// Per-session video bitrate cap (Mbps) applied to a newly starting
+    /// session while two sessions share one device (safe two-stream combo).
+    pub encoder_bitrate_cap_mbps: u32,
+    /// Per-session height cap (px) for the same safe two-stream combo.
+    pub encoder_max_height: u32,
 }
 
 impl Default for AppConfig {
@@ -170,6 +184,9 @@ impl Default for AppConfig {
             main_y: None,
             main_w: 1360.0,
             main_h: 860.0,
+            encoder_limit: 2,
+            encoder_bitrate_cap_mbps: 8,
+            encoder_max_height: 1080,
         }
     }
 }

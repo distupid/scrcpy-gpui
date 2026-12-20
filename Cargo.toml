@@ -10,14 +10,15 @@ name = "scrcpy-gpui"
 path = "src/main.rs"
 
 [dependencies]
-# GPUI from the Zed repository, pinned to a concrete revision.
-# Rev verified via `git ls-remote https://github.com/zed-industries/zed HEAD`
-# on 2026-12-20. gpui_platform::application() is the current entry point
-# (Application::new() was removed when platform code was split out).
+# GPUI was split out of the zed monorepo into zed-industries/gpui;
+# pointing at zed-industries/zed fails with 'no matching package named
+# gpui_platform'. Rev below is the one zed itself pins in its workspace
+# Cargo.toml (checked 2026-12-20). gpui_platform::application() is the
+# current entry point (Application::new() was removed in the split).
 # If you bump this rev, bump gpui and gpui_platform together and re-check
 # the API surface used in src/app.rs / src/main.rs.
-gpui = { git = "https://github.com/zed-industries/zed", rev = "ea378e1a69fad0984c8507b5dfa1f3e126348d6c" }
-gpui_platform = { git = "https://github.com/zed-industries/zed", rev = "ea378e1a69fad0984c8507b5dfa1f3e126348d6c" }
+gpui = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e", features = ["image"] }
+gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "ae352876787d0f3ec39592b7ba8fc6186eb4700e" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -26,14 +27,24 @@ anyhow = "1"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
-windows = { version = "0.58", features = [
+windows = { version = "0.62", features = [
     "Win32_Foundation",
-    "Win32_System_Threading",
     "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_SystemInformation",
+    "Win32_Security",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Shell",
+    "Win32_UI_HiDpi",
     "Win32_Graphics_Gdi",
+    "Win32_Storage_FileSystem",
 ] }
 
 [profile.release]

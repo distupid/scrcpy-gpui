@@ -387,7 +387,143 @@ impl AppView {
         id
     }
 
+    /// Encoder sessions currently running on one device. Every running
+    /// scrcpy window (main mirror or virtual display) holds one hardware
+    /// MediaCodec encoder slot on the phone; those slots are the scarce
+    /// resource this lock protects. Default limit is 2, the guaranteed
+    /// floor of two virtual displays each playing a video app.
+    fn encoder_used(&self, serial: &str, exclude_id: u64) -> usize {
+        self.cfg
+            .cards
+            .iter()
+            .filter(|c| c.id != exclude_id && c.serial == serial)
+            .filter(|c| self.procs.pid_of(c.id).is_some())
+            .count()
+    }
+
+    fn encoder_status_text(&self, card: &WindowCard) -> String {
+        let used = self.encoder_used(&card.serial, card.id)
+            + usize::from(self.procs.pid_of(card.id).is_some());
+        let limit = self.encoder_limit();
+        if self.procs.pid_of(card.id).is_some() {
+            format!("占用中 {used}/{limit} · 参数已锁定")
+        } else if card.encoder_queued {
+            format!("排队等待 {used}/{limit}")
+        } else {
+            format!("未占用 {used}/{limit}")
+        }
+    }
+
+    fn encoder_limit(&self) -> usize {
+        (self.cfg.encoder_limit.max(1)) as usize
+    }
+
+    /// Safe two-stream combo, applied ONLY to the card that is about to
+    /// start (never to an already-running, encoder-locked instance):
+    /// height capped (width scaled proportionally), bitrate and fps capped,
+    /// so two video apps stay within the phone's codec budget.
+    fn apply_safe_encoder_params(&mut self, card_id: u64) {
+        let max_h = self.cfg.encoder_max_height.max(360);
+        let cap_mbps = self.cfg.encoder_bitrate_cap_mbps.max(1);
+        let Some(card) = self.cfg.cards.iter_mut().find(|c| c.id == card_id) else {
+            return;
+        };
+        let p = &mut card.params;
+        let mut notes = Vec::new();
+        if p.res_h > max_h {
+            let w = (p.res_w as u64 * max_h as u64 / p.res_h as u64) as u32;
+            notes.push(format!("分辨率 {}x{}->{w}x{max_h}", p.res_w, p.res_h));
+            p.res_w = w.max(320);
+            p.res_h = max_h;
+        }
+        if p.bitrate_mbps > cap_mbps {
+            notes.push(format!("码率 {}M->{cap_mbps}M", p.bitrate_mbps));
+            p.bitrate_mbps = cap_mbps;
+        }
+        if p.fps > 60 {
+            notes.push(format!("帧率 {}->60", p.fps));
+            p.fps = 60;
+        }
+        let title = card.title.clone();
+        drop(card);
+        if !notes.is_empty() {
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "编码器保底：{title} 与已运行窗口共享设备编码器，自动降参（{}），已运行窗口参数锁定不变。",
+                    notes.join("，")
+                ),
+            );
+        }
+    }
+
+    /// Start queued cards (FIFO) whose device now has a free encoder slot.
+    fn promote_encoder_queue(&mut self) {
+        let queued: Vec<u64> = self
+            .cfg
+            .cards
+            .iter()
+            .filter(|c| c.encoder_queued && self.procs.pid_of(c.id).is_none())
+            .map(|c| c.id)
+            .collect();
+        for id in queued {
+            let Some(serial) = self
+                .cfg
+                .cards
+                .iter()
+                .find(|c| c.id == id)
+                .map(|c| c.serial.clone())
+            else {
+                continue;
+            };
+            if self.encoder_used(&serial, id) < self.encoder_limit() {
+                if let Some(card) = self.cfg.cards.iter_mut().find(|c| c.id == id) {
+                    card.encoder_queued = false;
+                }
+                self.log(LogLevel::Info, "编码器空位释放，排队窗口自动启动。".into());
+                self.start_card(id);
+            }
+        }
+    }
+
     fn start_card(&mut self, card_id: u64) {
+        self.start_card_inner(card_id, false);
+    }
+
+    /// `own_slot` is true only for restarting a card that was already
+    /// running: it reuses its own locked encoder slot and its exact
+    /// locked params, so a restart can never preempt another instance.
+    fn start_card_inner(&mut self, card_id: u64, own_slot: bool) {
+        let Some(card) = self.cfg.cards.iter().find(|c| c.id == card_id).cloned() else {
+            return;
+        };
+        if self.procs.pid_of(card_id).is_some() {
+            return; // already running; its encoder params stay locked
+        }
+        let used = self.encoder_used(&card.serial, card_id);
+        let limit = self.encoder_limit();
+        if !own_slot && used >= limit {
+            if let Some(slot) = self.cfg.cards.iter_mut().find(|c| c.id == card_id) {
+                slot.encoder_queued = true;
+            }
+            self.log(
+                LogLevel::Warn,
+                format!(
+                    "编码器已满：设备 {} 已有 {used}/{limit} 路占用（保底两路视频播放），{} 已排队，有空位自动启动，不抢占已运行窗口。",
+                    card.serial, card.title
+                ),
+            );
+            self.status = format!("{} 排队等待编码器（{used}/{limit}）", card.title);
+            self.mark_dirty();
+            return;
+        }
+        if let Some(slot) = self.cfg.cards.iter_mut().find(|c| c.id == card_id) {
+            slot.encoder_queued = false;
+        }
+        // Second stream on the same device: cap the NEW card only.
+        if used >= 1 {
+            self.apply_safe_encoder_params(card_id);
+        }
         let Some(card) = self.cfg.cards.iter().find(|c| c.id == card_id).cloned() else {
             return;
         };
@@ -427,17 +563,30 @@ impl AppView {
     }
 
     fn stop_card(&mut self, card_id: u64) {
+        if let Some(card) = self.cfg.cards.iter_mut().find(|c| c.id == card_id) {
+            card.encoder_queued = false;
+        }
         if self.procs.stop(card_id) {
-            if let Some(card) = self.cfg.cards.iter().find(|c| c.id == card_id) {
-                self.log(LogLevel::Info, format!("{} 已停止", card.title));
-                self.status = format!("{} 已停止", card.title);
+            if let Some(title) = self
+                .cfg
+                .cards
+                .iter()
+                .find(|c| c.id == card_id)
+                .map(|c| c.title.clone())
+            {
+                self.log(LogLevel::Info, format!("{title} 已停止"));
+                self.status = format!("{title} 已停止");
             }
         }
     }
 
     fn restart_card(&mut self, card_id: u64) {
+        // A running card restarts with its locked params in its own
+        // encoder slot; a stopped card goes through the normal gate
+        // (and queues if the device is already at the limit).
+        let was_running = self.procs.pid_of(card_id).is_some();
         self.stop_card(card_id);
-        self.start_card(card_id);
+        self.start_card_inner(card_id, was_running);
     }
 
     fn add_card(&mut self, mut card: WindowCard, autostart: bool) -> u64 {
@@ -549,6 +698,19 @@ impl AppView {
                     self.status = "没有可用的虚拟屏".into();
                     return;
                 };
+                if self.procs.pid_of(target.id).is_some() {
+                    // Encoder-locked instance: never restart or reparam it
+                    // to launch another app; that would break its playback.
+                    self.log(
+                        LogLevel::Warn,
+                        format!(
+                            "「{}」正在运行且编码器参数已锁定，不重启抢占。请改用「新建虚拟屏启动」（超限会自动排队），或先停止该窗口。",
+                            target.title
+                        ),
+                    );
+                    self.status = "已运行窗口编码器锁定，未抢占".into();
+                    return;
+                }
                 target.title = app.name.clone();
                 target.app_name = Some(app.name.clone());
                 target.package = Some(app.package.clone());
@@ -703,14 +865,21 @@ impl AppView {
             self.log(level, format!("[{title}] {line}"));
         }
         for card_id in self.procs.poll_exited() {
-            if let Some(card) = self.cfg.cards.iter().find(|c| c.id == card_id) {
+            if let Some(title) = self
+                .cfg
+                .cards
+                .iter()
+                .find(|c| c.id == card_id)
+                .map(|c| c.title.clone())
+            {
                 self.log(
                     LogLevel::Warn,
-                    format!("{} 的 scrcpy 进程已退出（窗口关闭或设备断开）", card.title),
+                    format!("{title} 的 scrcpy 进程已退出（窗口关闭或设备断开）"),
                 );
-                self.status = format!("{} 已停止", card.title);
+                self.status = format!("{title} 已停止");
             }
         }
+        self.promote_encoder_queue();
         // Track scrcpy window rects (position memory) every tick.
         let mut rects: HashMap<u64, window_state::WindowRect> = HashMap::new();
         for card in &self.cfg.cards {
@@ -972,7 +1141,7 @@ fn base_btn(label: impl Into<SharedString>, variant: BtnVariant) -> Div {
         .gap_1()
         .px_2()
         .py_1()
-        .rounded()
+        .rounded_md()
         .border_1()
         .border_color(rgb(border))
         .bg(rgb(bg))
@@ -1088,8 +1257,8 @@ impl AppView {
             if disabled {
                 div()
             } else {
-                div().cursor_pointer().on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
+                div().cursor_pointer().on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                    move |this, _: &gpui::MouseDownEvent, _, cx| {
                         apply(this, seg_value);
                         cx.notify();
                     },
@@ -1120,8 +1289,8 @@ impl AppView {
             if disabled {
                 div()
             } else {
-                div().cursor_pointer().on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
+                div().cursor_pointer().on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                    move |this, _: &gpui::MouseDownEvent, _, cx| {
                         if let Some(card) =
                             this.cfg.cards.iter_mut().find(|c| c.id == card_id)
                         {
@@ -1170,10 +1339,10 @@ impl AppView {
             .gap_2()
             .px_1()
             .py_1()
-            .rounded()
+            .rounded_md()
             .cursor_pointer()
             .hover(|s| s.bg(rgb(PANEL2)))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
                 apply(this, !on);
                 this.mark_dirty();
                 cx.notify();
@@ -1220,7 +1389,7 @@ impl AppView {
             .w_full()
             .px_2()
             .py_1()
-            .rounded()
+            .rounded_md()
             .border_1()
             .border_color(rgb(if focused { ACCENT } else { BORDER }))
             .bg(rgb(INSET))
@@ -1230,9 +1399,9 @@ impl AppView {
             .overflow_hidden()
             .whitespace_nowrap()
             .when(mono, |d| d)
-            .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| {
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, window, cx| {
                 this.focused_field = Some(field);
-                window.focus(&this.focus);
+                window.focus(&this.focus, cx);
                 cx.notify();
             }))
             .child(shown)
@@ -1248,7 +1417,7 @@ impl AppView {
             .w_full()
             .px_1()
             .py_1()
-            .rounded()
+            .rounded_md()
             .border_1()
             .border_color(rgb(BORDER))
             .bg(rgb(INSET))
@@ -1256,7 +1425,7 @@ impl AppView {
             .text_color(rgb(TEXT))
             .cursor_pointer()
             .hover(|s| s.border_color(rgb(ACCENT)))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
                 apply(this);
                 this.mark_dirty();
                 cx.notify();
@@ -1293,7 +1462,7 @@ impl AppView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded()
+                                    .rounded_md()
                                     .bg(rgb(PRIMARY))
                                     .text_color(rgb(0xffffff))
                                     .text_size(px(15.))
@@ -1342,7 +1511,7 @@ impl AppView {
                             .gap_2()
                             .px_2()
                             .py_1()
-                            .rounded()
+                            .rounded_md()
                             .border_1()
                             .border_color(rgb(if locked { ACCENT } else { BORDER_SOFT }))
                             .bg(rgb(if locked { ACCENT_DIM } else { PANEL3 }))
@@ -1377,7 +1546,7 @@ impl AppView {
                                         BtnVariant::Default
                                     },
                                 )
-                                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                                     this.on_toggle_lock();
                                     cx.notify();
                                 })),
@@ -1385,16 +1554,16 @@ impl AppView {
                     )
                     .child(div().flex_1())
                     .child(
-                        base_btn("⟲ 一键恢复上次会话", BtnVariant::Default).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                        base_btn("⟲ 一键恢复上次会话", BtnVariant::Default).on_mouse_down(gpui::MouseButton::Left,
+                            cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                                 this.restore_session();
                                 cx.notify();
                             }),
                         ),
                     )
                     .child(
-                        base_btn("■ 全部停止", BtnVariant::Danger).on_click(cx.listener(
-                            |this, _: &ClickEvent, _, cx| {
+                        base_btn("■ 全部停止", BtnVariant::Danger).on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                            |this, _: &gpui::MouseDownEvent, _, cx| {
                                 this.stop_all();
                                 cx.notify();
                             },
@@ -1404,15 +1573,15 @@ impl AppView {
     }
 
     // ---------- left column ----------
-    fn render_left(&mut self, cx: &mut Context<Self>) -> Div {
+    fn render_left(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let tab_wifi = self.cfg.tab_wifi;
         let connected = self.connected();
         let mut col = div()
             .w(px(232.))
             .flex_shrink_0()
             .h_full()
-            .overflow_y_scroll()
             .id("left-scroll")
+            .overflow_y_scroll()
             .border_r_1()
             .border_color(rgb(BORDER))
             .bg(rgb(PANEL))
@@ -1440,7 +1609,7 @@ impl AppView {
                     .child(
                         div()
                             .flex()
-                            .rounded()
+                            .rounded_md()
                             .border_1()
                             .border_color(rgb(BORDER))
                             .bg(rgb(INSET))
@@ -1462,7 +1631,7 @@ impl AppView {
             div()
                 .mx_3()
                 .mb_3()
-                .rounded()
+                .rounded_md()
                 .border_1()
                 .border_color(rgb(ACCENT))
                 .bg(rgb(ACCENT_DIM))
@@ -1507,7 +1676,7 @@ impl AppView {
                     )
                     .w_full()
                     .mt_2()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                         this.fetch_apps();
                         cx.notify();
                     })),
@@ -1527,7 +1696,7 @@ impl AppView {
             div()
                 .mx_3()
                 .mb_3()
-                .rounded()
+                .rounded_md()
                 .border_1()
                 .border_color(rgb(BORDER_SOFT))
                 .bg(rgb(PANEL3))
@@ -1589,7 +1758,7 @@ impl AppView {
             .justify_center()
             .gap_1()
             .py_1()
-            .rounded()
+            .rounded_md()
             .bg(rgb(if active { 0x2b303a } else { INSET }))
             .text_size(px(12.5))
             .font_weight(if active {
@@ -1600,7 +1769,7 @@ impl AppView {
             .text_color(rgb(if active { 0xffffff } else { MUTED }))
             .cursor_pointer()
             .when(wifi && self.wifi_connected, |d| d.child(dot(GREEN, 6.)))
-            .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
                 this.cfg.tab_wifi = wifi;
                 this.mark_dirty();
                 cx.notify();
@@ -1613,7 +1782,7 @@ impl AppView {
         if self.devices.is_empty() {
             list = list.child(
                 div()
-                    .rounded()
+                    .rounded_md()
                     .border_1()
                     .border_color(rgb(BORDER_SOFT))
                     .bg(rgb(PANEL3))
@@ -1632,7 +1801,7 @@ impl AppView {
             let model = device.model.clone();
             list = list.child(
                 div()
-                    .rounded()
+                    .rounded_md()
                     .border_1()
                     .border_color(rgb(if selected && ok { ACCENT } else { BORDER_SOFT }))
                     .bg(rgb(if selected && ok { ACCENT_DIM } else { PANEL3 }))
@@ -1640,7 +1809,7 @@ impl AppView {
                     .py_2()
                     .cursor_pointer()
                     .opacity(if ok { 1.0 } else { 0.75 })
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
                         if ok {
                             this.cfg.selected_serial = Some(serial.clone());
                             this.wifi_connected = false;
@@ -1716,7 +1885,7 @@ impl AppView {
             )
             .w_full()
             .mt_1()
-            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                 this.refresh_devices();
                 cx.notify();
             })),
@@ -1755,7 +1924,7 @@ impl AppView {
                             },
                         )
                         .flex_1()
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                             this.wifi_toggle();
                             cx.notify();
                         })),
@@ -1763,7 +1932,7 @@ impl AppView {
                     .child(
                         base_btn("填入上次地址", BtnVariant::Default)
                             .flex_1()
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                                 let addr = this.cfg.wifi_addr.clone();
                                 this.log(LogLevel::Info, format!("上次的 WiFi 地址：{addr}"));
                                 cx.notify();
@@ -1774,7 +1943,7 @@ impl AppView {
                 base_btn("⚡ 一键开启无线调试", BtnVariant::Default)
                     .w_full()
                     .mt_2()
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                         this.wireless_debug();
                         cx.notify();
                     })),
@@ -1785,7 +1954,7 @@ impl AppView {
                     .items_center()
                     .gap_2()
                     .mt_2()
-                    .rounded()
+                    .rounded_md()
                     .border_1()
                     .border_color(rgb(BORDER_SOFT))
                     .bg(rgb(PANEL3))
@@ -1866,7 +2035,7 @@ impl AppView {
                             },
                             BtnVariant::Default,
                         )
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                             this.fetch_apps();
                             cx.notify();
                         })),
@@ -1876,7 +2045,7 @@ impl AppView {
                             if self.cfg.apps_open { "折叠" } else { "展开" },
                             BtnVariant::Ghost,
                         )
-                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                             this.cfg.apps_open = !this.cfg.apps_open;
                             this.mark_dirty();
                             cx.notify();
@@ -1897,7 +2066,7 @@ impl AppView {
                             .flex_wrap()
                             .items_center()
                             .gap_2()
-                            .rounded()
+                            .rounded_md()
                             .border_1()
                             .border_color(rgb(BORDER))
                             .px_3()
@@ -1909,8 +2078,8 @@ impl AppView {
                                 self.designated_name()
                             ))
                             .child(
-                                base_btn("获取用户 App", BtnVariant::Primary).on_click(
-                                    cx.listener(|this, _: &ClickEvent, _, cx| {
+                                base_btn("获取用户 App", BtnVariant::Primary).on_mouse_down(gpui::MouseButton::Left,
+                                    cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                                         this.fetch_apps();
                                         cx.notify();
                                     }),
@@ -1933,7 +2102,7 @@ impl AppView {
             div()
                 .px_2()
                 .py_0()
-                .rounded()
+                .rounded_md()
                 .bg(rgb(if active { 0x2b303a } else { INSET }))
                 .text_size(px(12.))
                 .font_weight(if active {
@@ -1943,7 +2112,7 @@ impl AppView {
                 })
                 .text_color(rgb(if active { 0xffffff } else { MUTED }))
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
                     this.cfg.launch_mode = key.to_string();
                     this.mark_dirty();
                     cx.notify();
@@ -1969,7 +2138,7 @@ impl AppView {
             .child(
                 div()
                     .flex()
-                    .rounded()
+                    .rounded_md()
                     .border_1()
                     .border_color(rgb(BORDER))
                     .bg(rgb(INSET))
@@ -2043,8 +2212,8 @@ impl AppView {
             .gap_1()
             .mt_2()
             .max_h(px(216.))
-            .overflow_y_scroll()
-            .id("app-grid-scroll");
+            .id("app-grid-scroll")
+            .overflow_y_scroll();
         if filtered.is_empty() {
             grid = grid.child(
                 div()
@@ -2064,7 +2233,7 @@ impl AppView {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .rounded()
+                    .rounded_md()
                     .border_1()
                     .border_color(rgb(if selected { ACCENT } else { BORDER_SOFT }))
                     .bg(rgb(if selected { ACCENT_DIM } else { PANEL3 }))
@@ -2072,9 +2241,9 @@ impl AppView {
                     .py_1()
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(PANEL2)))
-                    .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
                         this.selected_app = Some(package.clone());
-                        if event.click_count() >= 2 {
+                        if event.click_count >= 2 {
                             this.launch_selected_app();
                         }
                         cx.notify();
@@ -2150,7 +2319,7 @@ impl AppView {
                     .py_1()
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                         this.launch_selected_app();
                         cx.notify();
                     })),
@@ -2201,8 +2370,8 @@ impl AppView {
                     )
                     .child(div().flex_1())
                     .child(
-                        base_btn("＋ 新建虚拟屏（默认参数）", BtnVariant::Primary).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                        base_btn("＋ 新建虚拟屏（默认参数）", BtnVariant::Primary).on_mouse_down(gpui::MouseButton::Left,
+                            cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                                 let mut p = Params::virtual_default();
                                 p.borderless = this.cfg.params.borderless;
                                 p.remember_pos = this.cfg.params.remember_pos;
@@ -2212,8 +2381,8 @@ impl AppView {
                         ),
                     )
                     .child(
-                        base_btn("＋ 新建虚拟屏（自定义参数）", BtnVariant::Default).on_click(
-                            cx.listener(|this, _: &ClickEvent, _, cx| {
+                        base_btn("＋ 新建虚拟屏（自定义参数）", BtnVariant::Default).on_mouse_down(gpui::MouseButton::Left,
+                            cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                                 let p = this.cfg.params.clone();
                                 this.new_virtual(p, "自定义参数");
                                 cx.notify();
@@ -2225,7 +2394,7 @@ impl AppView {
         if self.cfg.cards.is_empty() {
             list = list.child(
                 div()
-                    .rounded()
+                    .rounded_md()
                     .border_1()
                     .border_color(rgb(BORDER))
                     .px_4()
@@ -2358,8 +2527,8 @@ impl AppView {
             .py_2();
         if card.kind == CardKind::Virtual && running {
             actions = actions.child(
-                base_btn("弹出无边框窗口", BtnVariant::Active).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
+                base_btn("弹出无边框窗口", BtnVariant::Active).on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                    move |this, _: &gpui::MouseDownEvent, _, cx| {
                         if let Some(pid) = this.procs.pid_of(id) {
                             window_state::bring_to_front(pid);
                             this.log(LogLevel::Info, "无边框窗口已置于最前".into());
@@ -2380,7 +2549,7 @@ impl AppView {
                         BtnVariant::Default
                     },
                 )
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
                     let mut new_pinned = false;
                     if let Some(c) = this.cfg.cards.iter_mut().find(|c| c.id == id) {
                         c.pinned = !c.pinned;
@@ -2402,30 +2571,30 @@ impl AppView {
                 })),
             )
             .child(if running {
-                base_btn("■ 停止", BtnVariant::Danger).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
+                base_btn("■ 停止", BtnVariant::Danger).on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                    move |this, _: &gpui::MouseDownEvent, _, cx| {
                         this.stop_card(id);
                         cx.notify();
                     },
                 ))
             } else {
-                base_btn("▶ 启动", BtnVariant::Primary).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
+                base_btn("▶ 启动", BtnVariant::Primary).on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                    move |this, _: &gpui::MouseDownEvent, _, cx| {
                         this.start_card(id);
                         cx.notify();
                     },
                 ))
             })
-            .child(base_btn("重启", BtnVariant::Default).on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
+            .child(base_btn("重启", BtnVariant::Default).on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                move |this, _: &gpui::MouseDownEvent, _, cx| {
                     this.restart_card(id);
                     cx.notify();
                 },
             )))
             .child(div().w(px(1.)).h(px(20.)).bg(rgb(BORDER_SOFT)))
             .child(
-                base_btn("复制参数新建", BtnVariant::Ghost).on_click(cx.listener(
-                    move |this, _: &ClickEvent, _, cx| {
+                base_btn("复制参数新建", BtnVariant::Ghost).on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                    move |this, _: &gpui::MouseDownEvent, _, cx| {
                         if let Some(mut copy) =
                             this.cfg.cards.iter().find(|c| c.id == id).cloned()
                         {
@@ -2442,8 +2611,8 @@ impl AppView {
                 )),
             )
             .child(div().flex_1())
-            .child(base_btn("删除", BtnVariant::Ghost).on_click(cx.listener(
-                move |this, _: &ClickEvent, _, cx| {
+            .child(base_btn("删除", BtnVariant::Ghost).on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                move |this, _: &gpui::MouseDownEvent, _, cx| {
                     this.procs.stop(id);
                     this.cfg.cards.retain(|c| c.id != id);
                     this.log(LogLevel::Warn, "窗口卡片已删除".into());
@@ -2500,12 +2669,13 @@ impl AppView {
                             .child(stat(
                                 "帧率 / 码率",
                                 format!("{}fps · {}M · {}", p.fps, p.bitrate_mbps, p.codec),
-                            )),
+                            ))
+                            .child(stat("编码器占用", self.encoder_status_text(card))),
                     )
                     .child(
                         div()
                             .mt_2()
-                            .rounded()
+                            .rounded_md()
                             .bg(rgb(INSET))
                             .px_2()
                             .py_1()
@@ -2552,7 +2722,7 @@ impl AppView {
     }
 
     // ---------- right column: params ----------
-    fn render_params(&mut self, cx: &mut Context<Self>) -> Div {
+    fn render_params(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let p = self.cfg.params.clone();
         let presets: [(&str, u32, u32, u32, u32, u32); 3] = [
             ("1080p", 1920, 1080, 240, 60, 8),
@@ -2566,7 +2736,7 @@ impl AppView {
                 div()
                     .px_2()
                     .py_0()
-                    .rounded()
+                    .rounded_md()
                     .border_1()
                     .border_color(rgb(if active { ACCENT } else { BORDER }))
                     .bg(rgb(if active { ACCENT_DIM } else { PANEL2 }))
@@ -2578,7 +2748,7 @@ impl AppView {
                     })
                     .text_color(rgb(if active { 0xbcd8ff } else { MUTED }))
                     .cursor_pointer()
-                    .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
                         this.cfg.params.res_w = w;
                         this.cfg.params.res_h = h;
                         this.cfg.params.dpi = dpi;
@@ -2603,7 +2773,7 @@ impl AppView {
                 .flex()
                 .justify_center()
                 .py_1()
-                .rounded()
+                .rounded_md()
                 .bg(rgb(if active { 0x2b303a } else { INSET }))
                 .text_size(px(12.))
                 .font_weight(if active {
@@ -2613,7 +2783,7 @@ impl AppView {
                 })
                 .text_color(rgb(if active { 0xffffff } else { MUTED }))
                 .cursor_pointer()
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
                     this.cfg.params.codec = codec.to_string();
                     this.mark_dirty();
                     cx.notify();
@@ -2634,8 +2804,8 @@ impl AppView {
             .w(px(284.))
             .flex_shrink_0()
             .h_full()
-            .overflow_y_scroll()
             .id("right-scroll")
+            .overflow_y_scroll()
             .border_l_1()
             .border_color(rgb(BORDER))
             .bg(rgb(PANEL))
@@ -2657,7 +2827,7 @@ impl AppView {
                     .gap_2()
                     .child(
                         div()
-                            .rounded()
+                            .rounded_md()
                             .border_1()
                             .border_color(rgb(PURPLE_BORDER))
                             .bg(rgb(PURPLE_BG))
@@ -2807,7 +2977,7 @@ impl AppView {
                             .child(
                                 div()
                                     .flex()
-                                    .rounded()
+                                    .rounded_md()
                                     .border_1()
                                     .border_color(rgb(BORDER))
                                     .bg(rgb(INSET))
@@ -2894,7 +3064,7 @@ impl AppView {
                     )
                     .child(
                         div()
-                            .rounded()
+                            .rounded_md()
                             .border_1()
                             .border_color(rgb(BORDER_SOFT))
                             .bg(rgb(PANEL3))
@@ -2941,7 +3111,7 @@ impl AppView {
                             .child(field_label("启动命令预览（含已选 App）"))
                             .child(
                                 div()
-                                    .rounded()
+                                    .rounded_md()
                                     .border_1()
                                     .border_color(rgb(BORDER_SOFT))
                                     .bg(rgb(INSET))
@@ -2958,7 +3128,7 @@ impl AppView {
                             .py_2()
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                                 let p = this.cfg.params.clone();
                                 this.new_virtual(p, "右侧参数");
                                 cx.notify();
@@ -2977,8 +3147,8 @@ impl AppView {
         if self.cfg.log_open {
             let mut log_area = div()
                 .max_h(px(96.))
-                .overflow_y_scroll()
                 .id("log-scroll")
+                .overflow_y_scroll()
                 .border_b_1()
                 .border_color(rgb(BORDER_SOFT))
                 .bg(rgb(LOG_BG))
@@ -3002,7 +3172,7 @@ impl AppView {
                         .py_0()
                         .text_size(px(11.5))
                         .cursor_pointer()
-                        .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
+                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
                             this.status = "日志行已复制到剪贴板".into();
                             cx.notify();
@@ -3071,8 +3241,8 @@ impl AppView {
                         )),
                 )
                 .child(div().flex_1())
-                .child(base_btn("清空", BtnVariant::Ghost).on_click(cx.listener(
-                    |this, _: &ClickEvent, _, cx| {
+                .child(base_btn("清空", BtnVariant::Ghost).on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                    |this, _: &gpui::MouseDownEvent, _, cx| {
                         this.logs.clear();
                         cx.notify();
                     },
@@ -3086,7 +3256,7 @@ impl AppView {
                         ),
                         BtnVariant::Ghost,
                     )
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                         this.cfg.log_open = !this.cfg.log_open;
                         this.mark_dirty();
                         cx.notify();
@@ -3137,8 +3307,8 @@ impl Render for AppView {
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .overflow_y_scroll()
                             .id("center-scroll")
+                            .overflow_y_scroll()
                             .bg(rgb(BG))
                             .child(self.render_apps(cx))
                             .child(self.render_cards(cx)),

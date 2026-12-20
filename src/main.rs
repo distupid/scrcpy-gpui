@@ -14,7 +14,12 @@ mod window_state;
 
 use app::AppView;
 use config::APP_TITLE;
-use gpui::{point, px, size, App, Bounds, SharedString, TitlebarOptions, WindowBounds, WindowOptions};
+use gpui::{
+    point, px, size, App, AppContext, Bounds, Entity, SharedString, TitlebarOptions,
+    TaskExt, WindowBounds, WindowOptions,
+};
+use std::cell::RefCell;
+use std::rc::Rc;
 use single_instance::InstanceGuard;
 
 fn main() {
@@ -36,32 +41,34 @@ fn main() {
             },
             _ => Bounds::centered(None, size(px(main_w), px(main_h)), cx),
         };
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some(SharedString::from(APP_TITLE)),
-                        ..Default::default()
-                    }),
+        // open_window is async in current GPUI (returns Task<Result<..>>);
+        // capture the root entity so on_app_quit can shut it down.
+        let root: Rc<RefCell<Option<Entity<AppView>>>> = Rc::new(RefCell::new(None));
+        let root_in_window = root.clone();
+        cx.open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                titlebar: Some(TitlebarOptions {
+                    title: Some(SharedString::from(APP_TITLE)),
                     ..Default::default()
-                },
-                |window, cx| {
-                    cx.new(|cx| {
-                        AppView::new(window, cx, cfg, cfg_path, runtime, startup_logs)
-                    })
-                },
-            )
-            .expect("failed to open main window");
+                }),
+                ..Default::default()
+            },
+            move |window, cx| {
+                let entity = cx.new(|cx| {
+                    AppView::new(window, cx, cfg, cfg_path, runtime, startup_logs)
+                });
+                *root_in_window.borrow_mut() = Some(entity.clone());
+                entity
+            },
+        )
+        .detach_and_log_err(cx);
         // On quit: kill every scrcpy child and the adb server, save config.
-        cx.on_app_quit({
-            let window = window.clone();
-            move |cx| {
-                let window = window.clone();
-                async move {
-                    let _ = window.update(cx, |view, _, _| view.shutdown());
-                }
+        cx.on_app_quit(move |cx| {
+            if let Some(entity) = root.borrow().as_ref() {
+                entity.update(cx, |view, _| view.shutdown());
             }
+            async {}
         })
         .detach();
         cx.activate(true);
