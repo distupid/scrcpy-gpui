@@ -24,7 +24,6 @@ pub struct Runtime {
     pub dir: PathBuf,
     pub scrcpy: PathBuf,
     pub adb: PathBuf,
-    pub embedded_count: usize,
 }
 
 /// Extract embedded assets to `%LOCALAPPDATA%\ScrcpyGpuiManager\runtime\`
@@ -84,7 +83,6 @@ pub fn ensure_runtime() -> (Runtime, Vec<String>) {
         Runtime {
             scrcpy: pick("scrcpy.exe"),
             adb: pick("adb.exe"),
-            embedded_count: embedded::EMBEDDED_ASSETS.len(),
             dir,
         },
         log,

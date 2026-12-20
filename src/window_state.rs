@@ -91,10 +91,6 @@ mod imp {
         search
     }
 
-    pub fn rect_for_pid(pid: u32) -> Option<WindowRect> {
-        snapshot().by_pid.get(&pid).map(|(_, r)| *r)
-    }
-
     pub fn rect_for_pid_or_title(pid: Option<u32>, title: &str) -> Option<WindowRect> {
         let snap = snapshot();
         if let Some(pid) = pid {
@@ -146,12 +142,8 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{bring_to_front, rect_for_pid, rect_for_pid_or_title, screen_height, set_topmost};
+pub use imp::{bring_to_front, rect_for_pid_or_title, screen_height, set_topmost};
 
-#[cfg(not(windows))]
-pub fn rect_for_pid(_pid: u32) -> Option<WindowRect> {
-    None
-}
 #[cfg(not(windows))]
 pub fn rect_for_pid_or_title(_pid: Option<u32>, _title: &str) -> Option<WindowRect> {
     None

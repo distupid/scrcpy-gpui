@@ -331,3 +331,61 @@ Display #5 (activities from top to bottom):
             .any(|t| t.package == "com.android.launcher" && t.display_id == 0));
     }
 }
+
+/// Force-stop an app (`am force-stop <pkg>`): the 终止 action.
+pub fn force_stop(adb: &Adb, serial: &str, package: &str) -> Result<String, String> {
+    let out = adb.shell(serial, &["am", "force-stop", package])?;
+    if out.success {
+        Ok(format!("已终止 {package}（am force-stop）"))
+    } else {
+        Err(format!("终止 {package} 失败：{}", out.combined()))
+    }
+}
+
+/// Start an app's launcher activity on a specific display
+/// (`am start --display <id> -n <component>`), display 0 = 主屏幕.
+/// Falls back to monkey when the component cannot be resolved.
+pub fn start_on_display(
+    adb: &Adb,
+    serial: &str,
+    package: &str,
+    display_id: u32,
+) -> Result<String, String> {
+    let disp = display_id.to_string();
+    if let Some(component) = resolve_launcher(adb, serial, package) {
+        let args = [
+            "am",
+            "start",
+            "--display",
+            &disp,
+            "-a",
+            "android.intent.action.MAIN",
+            "-c",
+            "android.intent.category.LAUNCHER",
+            "-n",
+            &component,
+        ];
+        if shell_ok(adb, serial, &args) {
+            return Ok(format!(
+                "已在{}启动 {package}（am start --display {display_id} -n {component}）",
+                if display_id == 0 { "主屏幕" } else { "虚拟屏" }
+            ));
+        }
+    }
+    let args = [
+        "monkey",
+        "-p",
+        package,
+        "-c",
+        "android.intent.category.LAUNCHER",
+        "--display",
+        &disp,
+        "1",
+    ];
+    if shell_ok(adb, serial, &args) {
+        return Ok(format!("已启动 {package}（monkey --display {display_id}）"));
+    }
+    Err(format!(
+        "在 display {display_id} 启动 {package} 失败（ROM 拒绝 shell 启动）"
+    ))
+}

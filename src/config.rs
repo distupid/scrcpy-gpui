@@ -61,21 +61,6 @@ impl Default for Params {
     }
 }
 
-impl Params {
-    /// One-click defaults for a new virtual display.
-    pub fn virtual_default() -> Self {
-        Self::default()
-    }
-    /// One-click defaults for the main mirror.
-    pub fn main_default() -> Self {
-        Self {
-            borderless: false,
-            title: "主镜像".into(),
-            ..Self::default()
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CardKind {
@@ -149,9 +134,6 @@ pub struct AppConfig {
     pub params: Params,
     pub cards: Vec<WindowCard>,
     pub next_card_id: u64,
-    pub launch_mode: String, // main | new | existing
-    pub apps_open: bool,
-    pub log_open: bool,
     // Main window bounds (GPUI logical pixels).
     pub main_x: Option<f32>,
     pub main_y: Option<f32>,
@@ -181,9 +163,6 @@ impl Default for AppConfig {
             params: Params::default(),
             cards: Vec::new(),
             next_card_id: 1,
-            launch_mode: "new".into(),
-            apps_open: true,
-            log_open: true,
             main_x: None,
             main_y: None,
             main_w: 1360.0,
