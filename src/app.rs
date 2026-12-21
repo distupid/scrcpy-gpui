@@ -3,7 +3,7 @@
 //! No live preview anywhere: cards and app entries show icon + status only.
 
 use crate::apps::{self, UserApp};
-use crate::config::{self, AppConfig, CardKind, Params, WindowCard, APP_TITLE};
+use crate::config::{self, AppConfig, CardKind, LastWindowPosition, Params, WindowCard, APP_TITLE};
 use crate::device::{explain_error_zh, fmt_kb, Adb};
 use crate::scrcpy::{self, ProcessManager, Runtime};
 use crate::{display_pin, volume, window_state};

@@ -124,6 +124,29 @@ impl Default for WindowCard {
     }
 }
 
+/// Last-closed desktop rectangle for one launch target, kept
+/// separately from `cards`: terminating an app removes its card
+/// from the task list, and a virtual-display launch always creates
+/// a fresh card, so position memory stored only on the card was
+/// lost exactly when the user closed the window. Keyed by
+/// `main:{serial}` / `virtual:{serial}:{package}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LastWindowPosition {
+    pub key: String,
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+    pub maximized: bool,
+}
+
+impl Default for LastWindowPosition {
+    fn default() -> Self {
+        Self { key: String::new(), x: 700, y: 0, w: 540, h: 960, maximized: false }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -164,6 +187,10 @@ pub struct AppConfig {
     /// restarting the app to the virtual display must not be the
     /// routine pull-back (it resets app state / playback).
     pub pin_force_restart: bool,
+    /// Last-closed window rectangle per launch target (see
+    /// `LastWindowPosition`); restored on the next launch of the
+    /// same app / virtual display / main mirror.
+    pub last_window_positions: Vec<LastWindowPosition>,
 }
 
 impl Default for AppConfig {
@@ -187,6 +214,7 @@ impl Default for AppConfig {
             recent_apps: Vec::new(),
             pinned_apps: Vec::new(),
             pin_force_restart: false,
+            last_window_positions: Vec::new(),
         }
     }
 }

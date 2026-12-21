@@ -22,6 +22,23 @@ impl AppView {
             cfg.params.res_h = 1920;
             cfg.params.dpi = 320;
         }
+        // Seed last-closed positions from cards persisted by
+        // older versions (position used to live only on cards).
+        for card in &cfg.cards {
+            if card.w >= 120 && card.h >= 120 && card.x > -10_000 && card.y > -10_000 {
+                let key = Self::position_key(card);
+                if !cfg.last_window_positions.iter().any(|p| p.key == key) {
+                    cfg.last_window_positions.push(LastWindowPosition {
+                        key,
+                        x: card.x,
+                        y: card.y,
+                        w: card.w,
+                        h: card.h,
+                        maximized: card.maximized,
+                    });
+                }
+            }
+        }
         let adb = Adb::new(runtime.adb.clone());
         let procs = ProcessManager::new(runtime.scrcpy.clone());
         let scrcpy_version_label = scrcpy::scrcpy_version(&runtime.scrcpy)
@@ -138,6 +155,9 @@ impl AppView {
     }
 
     pub fn shutdown(&mut self) {
+        // Remember last-closed positions: sample every running
+        // window's final rectangle BEFORE killing it, then save.
+        self.capture_all_positions();
         self.procs.kill_all();
         scrcpy::kill_adb_server(&self.runtime.adb);
         self.save_config();
@@ -166,6 +186,143 @@ impl AppView {
 
     pub(super) fn mark_dirty(&mut self) {
         self.dirty_config = true;
+    }
+
+    // ---------- last-closed window position ----------
+    /// Position-memory key for a card: main mirror per device,
+    /// virtual display per device+app. Stored outside `cards`
+    /// because 终止 removes the card and every virtual launch
+    /// creates a fresh one (the old card-only memory was lost
+    /// exactly at close time).
+    pub(super) fn position_key(card: &WindowCard) -> String {
+        match card.kind {
+            CardKind::Main => format!("main:{}", card.serial),
+            CardKind::Virtual => format!(
+                "virtual:{}:{}",
+                card.serial,
+                card.package.as_deref().unwrap_or(&card.title)
+            ),
+        }
+    }
+
+    /// A rect worth remembering: minimized windows report
+    /// (-32000,-32000) with a tiny size; never overwrite the last
+    /// normal rectangle with that.
+    fn rect_is_normal(rect: &window_state::WindowRect) -> bool {
+        rect.w >= 120 && rect.h >= 120 && rect.x > -10_000 && rect.y > -10_000
+    }
+
+    /// Record a card's current desktop rectangle as its
+    /// last-closed position (card + persistent table). Only a
+    /// running process is sampled, matched by PID: sampling a
+    /// stopped card by title could steal another window's rect.
+    /// Returns true when something changed.
+    pub(super) fn capture_card_position(&mut self, card_id: u64) -> bool {
+        let Some(pid) = self.procs.pid_of(card_id) else {
+            return false;
+        };
+        let Some(card) = self.cfg.cards.iter().find(|c| c.id == card_id).cloned() else {
+            return false;
+        };
+        let Some(rect) = window_state::rect_for_pid_or_title(Some(pid), &card.title) else {
+            return false;
+        };
+        if !Self::rect_is_normal(&rect) {
+            return false;
+        }
+        self.record_position(&card, rect)
+    }
+
+    fn record_position(&mut self, card: &WindowCard, rect: window_state::WindowRect) -> bool {
+        let key = Self::position_key(card);
+        let mut changed = false;
+        if let Some(slot) = self.cfg.cards.iter_mut().find(|c| c.id == card.id) {
+            if (slot.x, slot.y, slot.w, slot.h, slot.maximized)
+                != (rect.x, rect.y, rect.w, rect.h, rect.maximized)
+            {
+                slot.x = rect.x;
+                slot.y = rect.y;
+                slot.w = rect.w;
+                slot.h = rect.h;
+                slot.maximized = rect.maximized;
+                changed = true;
+            }
+        }
+        match self
+            .cfg
+            .last_window_positions
+            .iter_mut()
+            .find(|p| p.key == key)
+        {
+            Some(slot) => {
+                if (slot.x, slot.y, slot.w, slot.h, slot.maximized)
+                    != (rect.x, rect.y, rect.w, rect.h, rect.maximized)
+                {
+                    slot.x = rect.x;
+                    slot.y = rect.y;
+                    slot.w = rect.w;
+                    slot.h = rect.h;
+                    slot.maximized = rect.maximized;
+                    changed = true;
+                }
+            }
+            None => {
+                self.cfg.last_window_positions.push(LastWindowPosition {
+                    key,
+                    x: rect.x,
+                    y: rect.y,
+                    w: rect.w,
+                    h: rect.h,
+                    maximized: rect.maximized,
+                });
+                changed = true;
+            }
+        }
+        if changed {
+            self.dirty_config = true;
+        }
+        changed
+    }
+
+    /// Capture every running window's final rectangle. Called
+    /// before kill_all on exit so the last-closed position is
+    /// what gets persisted, not the last 500ms tick sample.
+    pub(super) fn capture_all_positions(&mut self) {
+        for id in self.procs.running_ids() {
+            self.capture_card_position(id);
+        }
+    }
+
+    /// Apply the remembered last-closed rectangle to a card
+    /// about to launch (no-op when nothing was remembered or
+    /// position memory is off in its params).
+    pub(super) fn apply_last_position(&mut self, card_id: u64) {
+        let Some(card) = self.cfg.cards.iter().find(|c| c.id == card_id).cloned() else {
+            return;
+        };
+        if !card.params.remember_pos {
+            return;
+        }
+        let key = Self::position_key(&card);
+        let Some(pos) = self
+            .cfg
+            .last_window_positions
+            .iter()
+            .find(|p| p.key == key)
+            .cloned()
+        else {
+            return;
+        };
+        if pos.w < 120 || pos.h < 120 {
+            return;
+        }
+        if let Some(slot) = self.cfg.cards.iter_mut().find(|c| c.id == card_id) {
+            slot.x = pos.x;
+            slot.y = pos.y;
+            slot.w = pos.w;
+            slot.h = pos.h;
+            slot.maximized = pos.maximized;
+        }
     }
 
     pub(super) fn designated_serial(&self) -> Option<String> {
@@ -402,6 +559,10 @@ impl AppView {
         if self.procs.pid_of(card_id).is_some() {
             return; // already running; its encoder params stay locked
         }
+        // Restore the last-closed position for this app / virtual
+        // display / main mirror (fresh cards start at a default
+        // spot; the remembered rectangle wins).
+        self.apply_last_position(card_id);
         let used = self.encoder_used(&card.serial, card_id);
         let limit = self.encoder_limit();
         if !own_slot && used >= limit {
@@ -753,6 +914,9 @@ impl AppView {
     }
 
     pub(super) fn stop_card(&mut self, card_id: u64) {
+        // Final rectangle before the window disappears; persisted
+        // below so 终止/关闭主屏幕 restores to this exact spot.
+        self.capture_card_position(card_id);
         self.pin.pinned_displays.remove(&card_id);
         self.pin.pin_cooldown.remove(&card_id);
         self.pin.identification.forget(card_id);
@@ -770,6 +934,9 @@ impl AppView {
                 self.log(LogLevel::Info, format!("{title} 已停止"));
                 self.ui.status = format!("{title} 已停止");
             }
+        }
+        if self.dirty_config {
+            self.save_config();
         }
     }
 
@@ -1116,7 +1283,9 @@ impl AppView {
         self.app_list.app_displays.remove(package);
         self.spawn_force_stop(package);
         self.ui.status = format!("正在终止 {package}");
-        self.mark_dirty();
+        // Cards are gone but last_window_positions retains the
+        // final rectangle; persist now, not on a later tick.
+        self.save_config();
     }
 
     /// Task-list double-click on one entry. A card entry stops and
@@ -1153,7 +1322,7 @@ impl AppView {
                     }
                 }
                 self.ui.status = format!("{title} 已终止并移除");
-                self.mark_dirty();
+                self.save_config();
             }
             None => {
                 if let Some(pkg) = package {
@@ -1303,7 +1472,9 @@ impl AppView {
             };
             self.log(level, format!("[{title}] {line}"));
         }
-        for card_id in self.procs.poll_exited() {
+        let exited = self.procs.poll_exited();
+        let any_exited = !exited.is_empty();
+        for card_id in exited {
             self.pin.pinned_displays.remove(&card_id);
             self.pin.pin_cooldown.remove(&card_id);
             self.pin.identification.forget(card_id);
@@ -1321,6 +1492,13 @@ impl AppView {
                 self.ui.status = format!("{title} 已停止");
             }
         }
+        // A window the user closed directly: its final rectangle
+        // was sampled on the last tick; persist immediately
+        // instead of waiting for the periodic dirty-save, so
+        // closing the app right after cannot lose it.
+        if any_exited && self.dirty_config {
+            self.save_config();
+        }
         self.promote_encoder_queue();
         // Mouse hover/scroll isolation: clicks/drags are control
         // and pass through; hover-move and wheel only act on the
@@ -1332,27 +1510,11 @@ impl AppView {
             .filter_map(|id| self.procs.pid_of(id))
             .collect();
         window_state::update_scrcpy_pids(&scrcpy_pids);
-        // Track scrcpy window rects (position memory) every tick.
-        let mut rects: HashMap<u64, window_state::WindowRect> = HashMap::new();
-        for card in &self.cfg.cards {
-            if let Some(rect) =
-                window_state::rect_for_pid_or_title(self.procs.pid_of(card.id), &card.title)
-            {
-                rects.insert(card.id, rect);
-            }
-        }
-        for card in &mut self.cfg.cards {
-            if let Some(rect) = rects.get(&card.id) {
-                if (card.x, card.y, card.w, card.h) != (rect.x, rect.y, rect.w, rect.h) {
-                    card.x = rect.x;
-                    card.y = rect.y;
-                    card.w = rect.w;
-                    card.h = rect.h;
-                    card.maximized = rect.maximized;
-                    self.dirty_config = true;
-                }
-            }
-        }
+        // Track running scrcpy window rects every tick (500ms)
+        // into the last-closed position table. Stopped cards are
+        // not sampled: title matching could steal another
+        // window's rectangle and overwrite the remembered spot.
+        self.capture_all_positions();
         // Virtual-display pin guard (~every 0.5s tick, background
         // thread; in-flight flag prevents overlapping dumpsys runs,
         // so the effective interval is max(0.5s, dumpsys time)).
@@ -1710,3 +1872,50 @@ impl AppView {
     }
 }
 
+
+#[cfg(test)]
+mod position_tests {
+    use super::*;
+
+    fn card(kind: CardKind, package: Option<&str>) -> WindowCard {
+        WindowCard {
+            kind,
+            serial: "SERIAL1".into(),
+            package: package.map(str::to_string),
+            title: "标题".into(),
+            ..WindowCard::default()
+        }
+    }
+
+    #[test]
+    fn position_key_separates_main_and_virtual_per_app() {
+        assert_eq!(
+            AppView::position_key(&card(CardKind::Main, None)),
+            "main:SERIAL1"
+        );
+        assert_eq!(
+            AppView::position_key(&card(CardKind::Virtual, Some("com.example.app"))),
+            "virtual:SERIAL1:com.example.app"
+        );
+    }
+
+    #[test]
+    fn minimized_rect_is_not_remembered() {
+        let minimized = window_state::WindowRect {
+            x: -32000,
+            y: -32000,
+            w: 160,
+            h: 28,
+            maximized: false,
+        };
+        assert!(!AppView::rect_is_normal(&minimized));
+        let normal = window_state::WindowRect {
+            x: 100,
+            y: 0,
+            w: 540,
+            h: 960,
+            maximized: false,
+        };
+        assert!(AppView::rect_is_normal(&normal));
+    }
+}
