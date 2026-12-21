@@ -411,19 +411,29 @@ pub fn kill_adb_server(adb_exe: &PathBuf) {
 /// Preference: c2.* software encoders (newer, faster) over the
 /// legacy OMX.google.* ones.
 pub fn parse_software_encoder(text: &str, codec: &str) -> Option<String> {
+    // Real --list-encoders lines (scrcpy >= 2.x):
+    //   --video-codec=h264 --video-encoder=c2.android.avc.encoder  (sw)
+    // Older/other builds may annotate the codec as [h264].
     let mut fallback: Option<String> = None;
     for line in text.lines() {
         let line = line.trim();
-        let Some(rest) = line.strip_prefix("--video-encoder=") else {
-            continue;
-        };
         if !line.contains("(sw)") {
             continue;
         }
-        if !codec.is_empty() && !line.contains(&format!("[{codec}]")) {
+        let Some(pos) = line.find("--video-encoder=") else {
+            continue;
+        };
+        if !codec.is_empty()
+            && !line.contains(&format!("--video-codec={codec}"))
+            && !line.contains(&format!("[{codec}]"))
+        {
             continue;
         }
-        let name = rest.split_whitespace().next()?.to_string();
+        let name = line[pos + "--video-encoder=".len()..]
+            .trim_start_matches('\'')
+            .split(|c: char| c.is_whitespace() || c == '\'')
+            .next()?
+            .to_string();
         if name.starts_with("c2.") {
             return Some(name);
         }
