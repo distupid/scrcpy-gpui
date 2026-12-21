@@ -1,17 +1,19 @@
 //! Persistent configuration and shared data types.
 //!
-//! Single-file constraint: the exe must not create any other file, so
-//! the config JSON lives in the registry
-//! (`HKCU\Software\ScrcpyGpuiManager`, value `ConfigJson`), never in
-//! a `config.json` on disk.
+//! Storage: `config.json` next to the exe (user-approved relaxation
+//! of the old single-file rule — a whole JSON blob does not belong
+//! in the registry). If the exe directory is not writable, falls
+//! back to `%APPDATA%\ScrcpyGpuiManager\config.json` and says so in
+//! the startup log. First run migrates the legacy registry value
+//! (`HKCU\Software\ScrcpyGpuiManager`, `ConfigJson`) into the file;
+//! the registry value is left in place, never deleted.
 
 use serde::{Deserialize, Serialize};
 
 pub const APP_TITLE: &str = "Scrcpy GPUI Manager";
 
 /// Global launch parameters, edited via the header
-/// 「修改默认参数」 popup and saved to the registry `ConfigJson`
-/// value (defaults are the portrait 1080x1920/320, window height =
+/// 「修改默认参数」 popup and saved to `config.json` (defaults are the portrait 1080x1920/320, window height =
 /// screen height). Every new launch (virtual display or main
 /// mirror) uses these; already-running windows keep locked params.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -179,7 +181,7 @@ pub struct AppConfig {
     pub recent_apps: Vec<String>,
     /// Pinned packages, most recently pinned first. Pinned apps sort
     /// ahead of running / recent-use ordering in the app grid.
-    /// Persisted in the registry `ConfigJson` value (no file).
+    /// Persisted in `config.json`.
     pub pinned_apps: Vec<String>,
     /// Allow the pin guard's destructive last resort (force-stop +
     /// relaunch on the virtual display) when every lossless
@@ -219,18 +221,161 @@ impl Default for AppConfig {
     }
 }
 
-/// Load config from the registry; any failure yields defaults.
-/// No file is read or created.
-pub fn load() -> AppConfig {
-    registry_read()
-        .and_then(|json| serde_json::from_str::<AppConfig>(&json).ok())
-        .unwrap_or_default()
+/// Insert or overwrite one last-closed position entry. Pure
+/// function so the position table is black-box testable without
+/// a window. Returns true when the table changed.
+pub fn upsert_position(
+    table: &mut Vec<LastWindowPosition>,
+    key: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    maximized: bool,
+) -> bool {
+    match table.iter_mut().find(|p| p.key == key) {
+        Some(slot) => {
+            if (slot.x, slot.y, slot.w, slot.h, slot.maximized) == (x, y, w, h, maximized) {
+                false
+            } else {
+                slot.x = x;
+                slot.y = y;
+                slot.w = w;
+                slot.h = h;
+                slot.maximized = maximized;
+                true
+            }
+        }
+        None => {
+            table.push(LastWindowPosition {
+                key: key.to_string(),
+                x,
+                y,
+                w,
+                h,
+                maximized,
+            });
+            true
+        }
+    }
 }
 
-/// Save config to the registry. No file is created.
-pub fn save(cfg: &AppConfig) -> std::io::Result<()> {
-    let json = serde_json::to_string(cfg).unwrap_or_default();
-    registry_write(&json)
+/// Where the config file lives, in priority order.
+pub fn config_paths() -> (std::path::PathBuf, Option<std::path::PathBuf>) {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| std::path::PathBuf::from("."));
+    let primary = exe_dir.join("config.json");
+    let fallback = std::env::var_os("APPDATA").map(|appdata| {
+        std::path::PathBuf::from(appdata)
+            .join("ScrcpyGpuiManager")
+            .join("config.json")
+    });
+    (primary, fallback)
+}
+
+/// Load config, returning human-readable notes for the startup log
+/// (migration / fallback / corruption). Never silently loses the
+/// old settings: file (exe dir, then %APPDATA%) wins; if no file
+/// exists, the legacy registry value is migrated into the file.
+pub fn load_with_report() -> (AppConfig, Vec<String>) {
+    let (primary, fallback) = config_paths();
+    load_from(&primary, fallback.as_deref(), registry_read())
+}
+
+fn load_from(
+    primary: &std::path::Path,
+    fallback: Option<&std::path::Path>,
+    legacy_registry_json: Option<String>,
+) -> (AppConfig, Vec<String>) {
+    let mut notes = Vec::new();
+    for (path, is_fallback) in
+        std::iter::once((primary, false)).chain(fallback.map(|p| (p, true)))
+    {
+        match std::fs::read_to_string(path) {
+            Ok(text) => match serde_json::from_str::<AppConfig>(&text) {
+                Ok(cfg) => {
+                    if is_fallback {
+                        notes.push(format!(
+                            "配置：exe 同目录 config.json 不可用，已从回退路径读取 {}",
+                            path.display()
+                        ));
+                    }
+                    return (cfg, notes);
+                }
+                Err(e) => notes.push(format!(
+                    "配置：{} 解析失败（{e}），继续尝试其他来源，未覆盖原文件",
+                    path.display()
+                )),
+            },
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                notes.push(format!("配置：读取 {} 失败（{e}）", path.display()));
+            }
+            Err(_) => {}
+        }
+    }
+    // No usable file: migrate the legacy registry config if present.
+    if let Some(json) = legacy_registry_json {
+        match serde_json::from_str::<AppConfig>(&json) {
+            Ok(cfg) => {
+                match write_config(primary, fallback, &cfg) {
+                    Ok(path) => notes.push(format!(
+                        "配置：已将旧注册表配置（HKCU\\Software\\ScrcpyGpuiManager\\ConfigJson）迁移到 {}；注册表旧值保留未删，之后以 config.json 为准",
+                        path.display()
+                    )),
+                    Err(e) => notes.push(format!(
+                        "配置：旧注册表配置已读取，但写入 config.json 失败（{e}），本次先用迁移值运行"
+                    )),
+                }
+                return (cfg, notes);
+            }
+            Err(e) => notes.push(format!("配置：旧注册表配置解析失败（{e}），使用默认配置")),
+        }
+    }
+    (AppConfig::default(), notes)
+}
+
+/// Save config to `config.json` next to the exe; if that directory
+/// is not writable, fall back to %APPDATA%. Returns the path used
+/// so callers can log a fallback instead of failing silently.
+pub fn save(cfg: &AppConfig) -> std::io::Result<std::path::PathBuf> {
+    let (primary, fallback) = config_paths();
+    write_config(&primary, fallback.as_deref(), cfg)
+}
+
+fn write_config(
+    primary: &std::path::Path,
+    fallback: Option<&std::path::Path>,
+    cfg: &AppConfig,
+) -> std::io::Result<std::path::PathBuf> {
+    let json = serde_json::to_string_pretty(cfg).unwrap_or_default();
+    match write_atomic(primary, &json) {
+        Ok(()) => Ok(primary.to_path_buf()),
+        Err(primary_err) => match fallback {
+            Some(path) => {
+                if let Some(dir) = path.parent() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+                write_atomic(path, &json).map(|()| path.to_path_buf()).map_err(|_| primary_err)
+            }
+            None => Err(primary_err),
+        },
+    }
+}
+
+/// Write via a sibling temp file + rename so a crash mid-write
+/// cannot truncate the only copy of the config.
+fn write_atomic(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, contents)?;
+    match std::fs::rename(&tmp, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -243,6 +388,7 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+/// Legacy registry config, read only for first-run migration.
 #[cfg(windows)]
 fn registry_read() -> Option<String> {
     use windows::core::PCWSTR;
@@ -302,48 +448,117 @@ fn registry_read() -> Option<String> {
     }
 }
 
-#[cfg(windows)]
-fn registry_write(json: &str) -> std::io::Result<()> {
-    use windows::core::PCWSTR;
-    use windows::Win32::System::Registry::{
-        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
-        REG_OPTION_NON_VOLATILE, REG_SZ,
-    };
-    unsafe {
-        let subkey = wide(REG_SUBKEY);
-        let value = wide(REG_VALUE);
-        let data = wide(json);
-        let bytes: Vec<u8> = data.iter().flat_map(|u| u.to_le_bytes()).collect();
-        let mut key = HKEY::default();
-        let created = RegCreateKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR(subkey.as_ptr()),
-            Some(0),
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
-            None,
-            &mut key,
-            None,
-        );
-        if created.0 != 0 {
-            return Err(std::io::Error::from_raw_os_error(created.0 as i32));
-        }
-        let set = RegSetValueExW(key, PCWSTR(value.as_ptr()), Some(0), REG_SZ, Some(&bytes));
-        let _ = RegCloseKey(key);
-        if set.0 != 0 {
-            return Err(std::io::Error::from_raw_os_error(set.0 as i32));
-        }
-        Ok(())
-    }
-}
-
 #[cfg(not(windows))]
 fn registry_read() -> Option<String> {
     None
 }
 
-#[cfg(not(windows))]
-fn registry_write(_json: &str) -> std::io::Result<()> {
-    Ok(())
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "scrcpy-gpui-config-test-{}-{tag}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn migrates_registry_config_to_file_once() {
+        let dir = temp_dir("migrate");
+        let primary = dir.join("config.json");
+        let legacy = serde_json::to_string(&AppConfig {
+            global_volume: 33,
+            pinned_apps: vec!["com.example.app".into()],
+            last_window_positions: vec![LastWindowPosition {
+                key: "virtual:serial1:com.example.app".into(),
+                x: 10,
+                y: 20,
+                w: 540,
+                h: 960,
+                maximized: false,
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let (cfg, notes) = load_from(&primary, None, Some(legacy));
+        assert_eq!(cfg.global_volume, 33);
+        assert_eq!(cfg.pinned_apps, ["com.example.app"]);
+        assert_eq!(cfg.last_window_positions[0].x, 10);
+        assert!(notes.iter().any(|n| n.contains("迁移")), "{notes:?}");
+        // File now exists and wins over a different registry value.
+        let (cfg2, notes2) =
+            load_from(&primary, None, Some("{\"global_volume\":99}".into()));
+        assert_eq!(cfg2.global_volume, 33);
+        assert!(notes2.is_empty(), "{notes2:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_primary_falls_back_without_overwriting() {
+        let dir = temp_dir("corrupt");
+        let primary = dir.join("config.json");
+        let fallback = dir.join("appdata").join("config.json");
+        std::fs::write(&primary, "{not json").unwrap();
+        std::fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+        std::fs::write(&fallback, "{\"global_volume\":41}").unwrap();
+        let (cfg, notes) = load_from(&primary, Some(&fallback), None);
+        assert_eq!(cfg.global_volume, 41);
+        assert!(notes.iter().any(|n| n.contains("解析失败")), "{notes:?}");
+        assert!(notes.iter().any(|n| n.contains("回退路径")), "{notes:?}");
+        assert_eq!(std::fs::read_to_string(&primary).unwrap(), "{not json");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_falls_back_when_primary_unwritable() {
+        let dir = temp_dir("fallback");
+        // Primary parent is a file, so creating config.json.tmp fails.
+        let blocker = dir.join("blocker");
+        std::fs::write(&blocker, "x").unwrap();
+        let primary = blocker.join("config.json");
+        let fallback = dir.join("appdata").join("config.json");
+        let cfg = AppConfig { global_volume: 55, ..Default::default() };
+        let used = write_config(&primary, Some(&fallback), &cfg).unwrap();
+        assert_eq!(used, fallback);
+        let (loaded, _) = load_from(&primary, Some(&fallback), None);
+        assert_eq!(loaded.global_volume, 55);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn position_table_upsert_overwrites_same_key_only() {
+        let mut table = Vec::new();
+        assert!(upsert_position(&mut table, "virtual:S:com.a", 1, 2, 540, 960, false));
+        assert!(upsert_position(&mut table, "main:S", 3, 4, 540, 960, false));
+        // Same key, new rect: overwrite in place, no duplicate.
+        assert!(upsert_position(&mut table, "virtual:S:com.a", 100, 0, 540, 960, true));
+        assert_eq!(table.len(), 2);
+        let a = table.iter().find(|p| p.key == "virtual:S:com.a").unwrap();
+        assert_eq!((a.x, a.y, a.maximized), (100, 0, true));
+        // Identical rect: no change reported (no dirty save churn).
+        assert!(!upsert_position(&mut table, "virtual:S:com.a", 100, 0, 540, 960, true));
+        // Other device/app keys untouched.
+        let m = table.iter().find(|p| p.key == "main:S").unwrap();
+        assert_eq!((m.x, m.y), (3, 4));
+    }
+
+    #[test]
+    fn old_registry_json_shape_still_parses() {
+        // Config written by registry-era builds: missing newer fields
+        // must default, unknown fields must not break parsing.
+        let old = r#"{"global_volume":66,"volume_locked":false,
+            "params":{"res_w":720,"res_h":1280,"dpi":240},
+            "future_field":true}"#;
+        let cfg: AppConfig = serde_json::from_str(old).unwrap();
+        assert_eq!(cfg.global_volume, 66);
+        assert!(!cfg.volume_locked);
+        assert_eq!(cfg.params.res_w, 720);
+        assert_eq!(cfg.encoder_limit, 2);
+        assert!(cfg.last_window_positions.is_empty());
+    }
 }

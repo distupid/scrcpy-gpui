@@ -3,12 +3,15 @@
 Rust + GPUI + scrcpy/adb 的 Windows 10/11 x64 单文件 exe：多设备管理、
 已安装 App 获取与启动、多个 `new-display` 虚拟屏、无边框弹出、
 窗口位置记忆、WASAPI 全局音量锁定。无黑框（`windows_subsystem = "windows"`），
-scrcpy/adb/DLL 内嵌 exe。**单文件约束：除 exe 本身外不创建任何
-文件**——配置存注册表、图标只存内存、日志只复制到剪贴板；例外
-是内嵌 scrcpy/adb/DLL 运行时（Windows 无法从内存加载 exe/DLL，
-scrcpy 也要从磁盘读 `scrcpy-server` 推送），运行时临时解压到
+scrcpy/adb/DLL 内嵌 exe。**文件约束（第十二轮放宽）**：配置存
+exe 同目录 `config.json`（不可写时回退
+`%APPDATA%\ScrcpyGpuiManager\config.json` 并日志明示；首次启动
+自动迁移旧注册表配置，旧值保留未删）；图标只存内存、日志只
+复制到剪贴板。除 config.json 外仍不创建其他文件——例外是内嵌
+scrcpy/adb/DLL 运行时（Windows 无法从内存加载 exe/DLL，scrcpy
+也要从磁盘读 `scrcpy-server` 推送），运行时临时解压到
 `%TEMP%\ScrcpyGpuiManager-<pid>\`，退出时自动删除，崩溃残留
-下次启动清理。不写 exe 同目录、不写 APPDATA/LOCALAPPDATA。
+下次启动清理。
 手机侧例外（用户已放行）：图标助手 dex 临时推到手机
 `/data/local/tmp/scrcpy-gpui-icons.dex`，用完立即删除。
 
@@ -25,7 +28,7 @@ scrcpy 也要从磁盘读 `scrcpy-server` 推送），运行时临时解压到
 |---|---|
 | 顶栏：logo、标题、版本号（Cargo.toml version）、全局音量+锁定（可拖动滑杆）、启动/关闭主屏幕（状态同步切换）、修改默认参数（模态弹窗） | `src/app/render.rs::render_header`，分段式滑杆 `slider()` |
 | 左栏 232px：USB/WiFi 页签、设备卡、刷新、WiFi 连接/无线调试、设备信息（总内存/存储/size/density） | `render_left` / `render_usb_tab` / `render_wifi_tab` |
-| 中间：已安装的App（搜索、状态图例、放大条目卡片） | `render_apps` / `render_app_cell`，单击选中（边框指示，无打勾图标）、双击新虚拟屏启动；运行中条目右上角 📌 左侧有仅图标的 ■ 终止按钮（停投屏释放编码器+force-stop，点击不触发选中/启动），状态徽标+内存数值（如 256 MB，无「内存」文字），右上角 📌 置顶按钮（置顶优先于运行中/最近使用，存注册表），条目响应式网格拉伸填满容器宽度、四周等距 |
+| 中间：已安装的App（搜索、状态图例、放大条目卡片） | `render_apps` / `render_app_cell`，单击选中（边框指示，无打勾图标）、双击新虚拟屏启动；运行中条目右上角 📌 左侧有仅图标的 ■ 终止按钮（停投屏释放编码器+force-stop，点击不触发选中/启动），状态徽标+内存数值（如 256 MB，无「内存」文字），右上角 📌 置顶按钮（置顶优先于运行中/最近使用，存 config.json），条目响应式网格拉伸填满容器宽度、四周等距 |
 | 右栏 300px：当前启动App任务列表 | `render_right_tasks`，运行/排队窗口 + 外部启动的任务，单击选中/窗口置前、双击终止并从列表移除 |
 | 底部：日志/adb shell 两标签，向上折叠展开高度=窗口 1/3 + 状态栏（投屏窗口/编码器/音量统计）；adb shell 窗口可向指定设备发送命令并显示输出 | `render_footer`，日志行点击复制；日志区「复制日志」复制纯文本到剪贴板，不建文件 |
 | 无边框弹出窗口（原型模拟层） | 真实 scrcpy `--window-borderless` 原生窗口；位置/置顶由 `src/window_state.rs` Win32 跟踪 |
@@ -87,8 +90,14 @@ GPUI 无原生 range/text input：滑杆用 20 段定位 + 按住拖动跨段更
   失败会让整批锁定静默失效）；应用结果/未找到会话的诊断写日志。
 - **单实例**：Named Mutex `Local\ScrcpyGpuiManager.SingleInstance`，
   重复启动按标题找已有窗口恢复并置前，然后退出。
-- **配置**：存注册表 `HKCU\Software\ScrcpyGpuiManager` 的
-  `ConfigJson` 值，不创建 config.json；保存指定设备、全局默认参数
+- **配置**：存 exe 同目录 `config.json`（原子写：临时文件+
+  rename；exe 目录不可写时回退
+  `%APPDATA%\ScrcpyGpuiManager\config.json`，启动/保存日志写明
+  实际路径；首次启动把旧注册表
+  `HKCU\Software\ScrcpyGpuiManager\ConfigJson` 迁移进文件，
+  注册表旧值保留未删，之后以 config.json 为准；文件损坏时
+  不覆盖原文件、尝试回退路径/旧注册表并日志说明）；保存指定
+  设备、全局默认参数
   （顶栏「修改默认参数」弹窗编辑保存，后续启动统一使用）、窗口卡片
   与位置、主窗口 bounds、音量与锁定、最近启动记录。
 - **子进程**：`CREATE_NO_WINDOW` 隐藏启动，stdout/stderr 逐行进日志，
@@ -107,7 +116,7 @@ src/app/logic.rs            行为：设备/App 动作、编码器锁、守护�
 src/app/render.rs           绘制：顶栏/左栏/App 网格/任务列表/参数弹窗/底部
 src/app/controls.rs         小控件：按钮/徽标/滑杆/文本输入
 src/app/view_model.rs       纯数据视图模型（任务条目/参数行，含单元测试）
-src/config.rs               配置类型与注册表存取（不建文件）
+src/config.rs               配置类型与 config.json 存取/注册表迁移
 src/device.rs               adb 设备/WiFi/无线调试、中文错误解释
 src/apps.rs                 用户 App 列表、名称、dex 图标+APK 回退、最近使用排序
 tools/icon-helper/          图标助手 dex 源码/预编译 dex/可复现构建脚本
@@ -169,7 +178,7 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
    （如「256 MB」，RSS 约 3 秒刷新，无「内存」文字）。
    条目右上角 📌 小图标点击切换置顶/取消（已置顶高亮，点击不
    触发选中/双击启动），置顶的排最前面（优先于运行中/最近使用），
-   置顶列表存注册表 `ConfigJson.pinned_apps` 持久化；其余运行中
+   置顶列表存 config.json `pinned_apps` 持久化；其余运行中
    优先、再按最近使用排序（本程序启动记录优先，其次设备
    usagestats/recents，读不到时按名称）。条目响应式网格排列：
    列数按中间栏宽度自适应（最小条目约 300px），网格列
@@ -186,7 +195,7 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
    不误杀在别处运行的 App。
 4. 顶栏「⚙ 修改默认参数」弹窗编辑全局参数（分辨率/DPI/帧率/
    码率/视频与音频编码/音频/无边框等开关/编码器上限），点保存
-   写入注册表，后续启动虚拟屏与主屏幕统一使用；已运行窗口
+   写入 config.json，后续启动虚拟屏与主屏幕统一使用；已运行窗口
    参数锁定不变。默认竖屏 1080x1920/320、窗口高=屏幕高。
 5. 顶部全局音量（可拖动）+ 锁定控制全部窗口；「▶ 启动主屏幕」
    启动无边框主屏幕镜像（已运行时置前，不重复占编码器）；
@@ -213,7 +222,7 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
   避免两路合计撞手机编解码上限；已运行的第一路不受影响，日志会写明降了什么。
 - **卡片显示占用状态**：每张窗口卡片显示「编码器占用：占用中 x/2 · 参数已锁定 /
   排队等待 x/2 / 未占用 x/2」。
-- 上述三个数值都可在注册表 `ConfigJson` 里改（`encoder_limit`、
+- 上述三个数值都可在 config.json 里改（`encoder_limit`、
   `encoder_bitrate_cap_mbps`、`encoder_max_height`）；把上限调高前请确认
   手机编码器并发能力，否则视频 App 可能互相抢占。
 
@@ -258,11 +267,20 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
   会吃掉点击、与保留控制的语义相反，WM_NCHITTEST 也无法
   选择性丢 hover/滚轮保留点击，故不采用（详见
   `src/window_state.rs` 注释）。局限：焦点级隔离，不是
-  scrcpy 内部按 display 路由输入。
+  scrcpy 内部按 display 路由输入。**钩子被系统摘除的风险**：
+  Windows 对低级钩子回调有执行超时（LowLevelHooksTimeout，
+  默认约 300ms），回调超时系统会静默移除钩子且无通知、无
+  查询 API——往往发生在机器最忙、隔离最该起作用的时候。
+  对策：回调只做原子操作+至多两次 Win32 查询、锁用
+  try_read 非阻塞（争用时放行事件而不是阻塞回调）、钩子
+  线程不碰 adb/dumpsys/UI；钩子每 60 秒主动重装一次，被
+  静默摘除后最迟一个周期恢复，重装/失败都写日志。残余
+  风险：摘除到下次重装之间（最长约 60 秒）hover/滚动隔离
+  不生效，点击控制不受影响。
 - **窗口跟踪 / 记住最后关闭的位置**：运行中每 500ms 按 PID 采样
   scrcpy 窗口矩形（同 PID 多窗口取最大者），写入独立于卡片的
-  last-closed 位置表（主镜像按设备、虚拟屏按设备+App，注册表
-  `ConfigJson` 的 `last_window_positions`）；终止删卡、新建虚拟屏
+  last-closed 位置表（主镜像按设备、虚拟屏按设备+App，
+  config.json 的 `last_window_positions`）；终止删卡、新建虚拟屏
   卡片都不会丢。关闭路径（双击终止、关闭主屏幕、用户直接关
   投屏窗口、程序退出）都会在窗口消失前抓最终矩形并立即保存，
   下次启动同一 App/虚拟屏/主镜像恢复到最后关闭位置。最小化
@@ -271,7 +289,7 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
 - **悬浮工具条**：参数开关保留，但未实现 Win32 叠加工具条窗口；
   无边框窗口的置顶/最小化/关闭用任务列表与 scrcpy 快捷键完成。
 - **文本输入**：自绘输入框支持基本输入/退格，不支持 IME 组词与
-  文本选择；中文窗口标题建议在注册表配置中预置或用英文。
+  文本选择；中文窗口标题建议在 config.json 中预置或用英文。
 
 ### 虚拟屏固定：禁止 App 跳回主屏幕
 
@@ -374,7 +392,7 @@ workflow、无需 Android SDK；运行时 stdin 流式推手机
 启动统一使用）。删除左栏「当前指定设备」区块及死代码，左栏
 新增设备信息（总内存/可用、存储/可用、剪切板内容，读不到如实
 显示系统限制）。已安装 App 按最近使用排序（本程序启动记录存
-注册表优先，其次 usagestats/recents），条目 328px、四周 12px
+config.json 启动记录优先，其次 usagestats/recents），条目 328px、四周 12px
 等距；运行中条目显示占用内存（RSS 约 3 秒刷新）。虚拟屏跳转
 锁定更极致：守护轮询约 0.5 秒、绑定轮询 150ms、逐个任务无损
 移动、校验等待缩短；force-stop「重启到虚拟屏」默认禁用、仅
@@ -407,3 +425,31 @@ dex 安全软件/MDM 拦截风险、APK 兜底保证；AppView 30+ 字段
 （跨进程窗口过程无法拦截、吃点击语义相反，理由见
 `src/window_state.rs`）。
 `cargo check --target x86_64-pc-windows-msvc --tests` 零警告。
+
+第十一轮（记住最后关闭位置 + 标题版本号 + 终止图标 + 三子系统
+补齐）：位置表独立于卡片、关闭前抓最终矩形立即保存；顶栏标题
+旁状态徽标改版本号；条目取消选中打勾、加仅图标终止按钮；
+图标 dex/APK 双路径、虚拟屏锁定删伪 move 命令改 move-stack、
+音量会话重试约 2.5 秒。
+
+第十二轮（配置改回 config.json + 钩子补强 + 验证标准改进）：
+用户放宽单文件规矩，配置从注册表整坨 JSON 改回 exe 同目录
+`config.json`（不可写回退 %APPDATA% 并日志明示，首次启动迁移
+旧注册表值且保留未删，原子写防截断）；WH_MOUSE_LL 回调改
+try_read 非阻塞、钩子每 60 秒主动重装防系统超时静默摘除、
+重装/失败写日志，README 写明残余风险；黑盒测试补 dumpsys
+多版本样本（旧 mDisplayId/TaskRecord、visibleRequested 误判、
+CRLF、截断、RESUMED 前台）、图标协议噪声/截断/错版本、位置
+表 upsert、配置迁移/损坏回退/不可写回退（全仓 34 个测试）。
+
+## 验证标准（诚实版）
+
+`cargo check` 零警告只证明类型检查通过，不证明程序能在
+Windows 上启动、渲染、投屏——它不做完整代码生成/链接，更不
+跑真实窗口。前十一轮把零警告当质量门槛是选错了标准。当前
+验证分三层：① 宿主机单元/黑盒测试（解析逻辑、协议、位置表、
+配置迁移）；② GitHub Actions windows-latest 真实
+`cargo build --release` 编译链接出 exe；③ 用户真机实测反馈
+（投屏、跳转、图标、音量、鼠标隔离）。第③层未覆盖的都算
+未验证：本轮 config.json 迁移/回退、钩子重装、hover 隔离在
+真机上的实际效果，均待实测确认，不以零警告冒充已验证。

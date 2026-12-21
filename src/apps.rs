@@ -728,6 +728,39 @@ mod tests {
     }
 
     #[test]
+    fn icon_protocol_tolerates_noise_and_truncation() {
+        let png = png_bytes(4, 4, [0, 255, 0, 255]);
+        let mut bytes = b"WARNING: app_process noise\n".to_vec();
+        bytes.extend_from_slice(b"SGPI");
+        bytes.extend_from_slice(&1i32.to_be_bytes());
+        bytes.extend_from_slice(&2i32.to_be_bytes()); // claims 2, sends 1.5
+        let pkg = "com.example.one";
+        bytes.extend_from_slice(&(pkg.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(pkg.as_bytes());
+        bytes.extend_from_slice(&(png.len() as i32).to_be_bytes());
+        bytes.extend_from_slice(&png);
+        // Second entry truncated mid-PNG: first icon must survive.
+        let pkg2 = "com.example.two";
+        bytes.extend_from_slice(&(pkg2.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(pkg2.as_bytes());
+        bytes.extend_from_slice(&(png.len() as i32).to_be_bytes());
+        bytes.extend_from_slice(&png[..3]);
+        let icons = parse_icon_protocol(&bytes);
+        assert_eq!(icons.len(), 1);
+        assert_eq!(icons[0].0, pkg);
+        // Wrong version / empty / negative count: no icons, no panic.
+        let mut bad = b"SGPI".to_vec();
+        bad.extend_from_slice(&99i32.to_be_bytes());
+        bad.extend_from_slice(&1i32.to_be_bytes());
+        assert!(parse_icon_protocol(&bad).is_empty());
+        assert!(parse_icon_protocol(b"").is_empty());
+        let mut neg = b"SGPI".to_vec();
+        neg.extend_from_slice(&1i32.to_be_bytes());
+        neg.extend_from_slice(&(-5i32).to_be_bytes());
+        assert!(parse_icon_protocol(&neg).is_empty());
+    }
+
+    #[test]
     fn embedded_dex_base64_decodes() {
         let dex = decode_base64(ICON_HELPER_DEX_B64).expect("b64");
         assert_eq!(&dex[..4], b"dex\n");

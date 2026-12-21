@@ -1176,7 +1176,7 @@ impl AppView {
 
     // ---------- 修改默认参数 popup ----------
     /// Modal overlay editing the global default params. Save writes
-    /// the registry config; every subsequent launch (virtual
+    /// config.json; every subsequent launch (virtual
     /// display / main mirror) uses them, running windows keep
     /// their locked params.
     fn render_params_popup(&mut self, cx: &mut Context<Self>) -> Div {
@@ -1348,7 +1348,7 @@ impl AppView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child("修改默认参数"),
                     )
-                    .child(badge("全局使用 · 保存到注册表".into(), ACCENT_DIM, 0xbcd8ff)),
+                    .child(badge("全局使用 · 保存到 config.json".into(), ACCENT_DIM, 0xbcd8ff)),
             )
             .child(
                 div()

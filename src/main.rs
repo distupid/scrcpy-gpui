@@ -30,8 +30,11 @@ fn main() {
         InstanceGuard::AlreadyRunning => return, // existing window activated
     };
 
-    let cfg = config::load();
-    let (runtime, startup_logs) = scrcpy::ensure_runtime();
+    let (cfg, config_notes) = config::load_with_report();
+    let (runtime, mut startup_logs) = scrcpy::ensure_runtime();
+    // Config migration / fallback notes first, so the user sees
+    // where their settings now live.
+    startup_logs.splice(0..0, config_notes);
     let (main_w, main_h) = (cfg.main_w.max(960.0), cfg.main_h.max(600.0));
     let (main_x, main_y) = (cfg.main_x, cfg.main_y);
 
@@ -66,7 +69,7 @@ fn main() {
         )
         .detach_and_log_err(cx);
         // On quit: kill scrcpy children + adb server, save config to
-        // the registry, delete the temp runtime extraction.
+        // config.json, delete the temp runtime extraction.
         cx.on_app_quit(move |cx| {
             if let Some(entity) = root.borrow().as_ref() {
                 entity.update(cx, |view, _| view.shutdown());

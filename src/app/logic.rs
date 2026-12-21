@@ -105,6 +105,8 @@ impl AppView {
                 shell_output: Vec::new(),
                 shell_expanded: false,
                 last_vol_msg: String::new(),
+                config_path_logged: None,
+                hook_installs_logged: 0,
             },
             tx,
             rx,
@@ -178,8 +180,21 @@ impl AppView {
     }
 
     pub(super) fn save_config(&mut self) {
-        if let Err(e) = config::save(&self.cfg) {
-            self.log(LogLevel::Err, format!("保存配置失败：{e}"));
+        match config::save(&self.cfg) {
+            Ok(path) => {
+                // Log the actual location once (and again if it
+                // changes, e.g. exe dir became unwritable).
+                if self.ui.config_path_logged.as_deref() != Some(path.as_path()) {
+                    self.log(
+                        LogLevel::Info,
+                        format!("配置保存到 {}", path.display()),
+                    );
+                    self.ui.config_path_logged = Some(path);
+                }
+            }
+            Err(e) => {
+                self.log(LogLevel::Err, format!("保存配置失败：{e}"));
+            }
         }
         self.dirty_config = false;
     }
@@ -248,35 +263,16 @@ impl AppView {
                 changed = true;
             }
         }
-        match self
-            .cfg
-            .last_window_positions
-            .iter_mut()
-            .find(|p| p.key == key)
-        {
-            Some(slot) => {
-                if (slot.x, slot.y, slot.w, slot.h, slot.maximized)
-                    != (rect.x, rect.y, rect.w, rect.h, rect.maximized)
-                {
-                    slot.x = rect.x;
-                    slot.y = rect.y;
-                    slot.w = rect.w;
-                    slot.h = rect.h;
-                    slot.maximized = rect.maximized;
-                    changed = true;
-                }
-            }
-            None => {
-                self.cfg.last_window_positions.push(LastWindowPosition {
-                    key,
-                    x: rect.x,
-                    y: rect.y,
-                    w: rect.w,
-                    h: rect.h,
-                    maximized: rect.maximized,
-                });
-                changed = true;
-            }
+        if config::upsert_position(
+            &mut self.cfg.last_window_positions,
+            &key,
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            rect.maximized,
+        ) {
+            changed = true;
         }
         if changed {
             self.dirty_config = true;
@@ -1041,7 +1037,7 @@ impl AppView {
     }
 
     /// Remember this tool's own launches (most recent first) as the
-    /// recent-use ordering fallback; persisted in the registry.
+    /// recent-use ordering fallback; persisted in config.json.
     pub(super) fn record_recent_launch(&mut self, package: &str) {
         self.cfg.recent_apps.retain(|p| p != package);
         self.cfg.recent_apps.insert(0, package.to_string());
@@ -1052,7 +1048,7 @@ impl AppView {
     /// Toggle an app's pinned state (📌 button at the cell's
     /// top-right corner). Pinned apps sort ahead of running /
     /// recent-use ordering; the list is persisted immediately to
-    /// the registry `ConfigJson` value (no file is created).
+    /// config.json next to the exe.
     pub(super) fn toggle_pinned_app(&mut self, package: &str) {
         if self.cfg.pinned_apps.iter().any(|p| p == package) {
             self.cfg.pinned_apps.retain(|p| p != package);
@@ -1178,7 +1174,7 @@ impl AppView {
         self.log(
             LogLevel::Ok,
             format!(
-                "默认参数已保存（注册表）：{}x{}/{}dpi · {}fps · {}M · {} · 音频{} · 无边框{} · 编码器上限 {} 路。后续启动统一使用，已运行窗口参数锁定不变。",
+                "默认参数已保存（config.json）：{}x{}/{}dpi · {}fps · {}M · {} · 音频{} · 无边框{} · 编码器上限 {} 路。后续启动统一使用，已运行窗口参数锁定不变。",
                 self.cfg.params.res_w,
                 self.cfg.params.res_h,
                 self.cfg.params.dpi,
@@ -1557,6 +1553,30 @@ impl AppView {
             .filter_map(|id| self.procs.pid_of(id))
             .collect();
         window_state::update_scrcpy_pids(&scrcpy_pids);
+        // Surface mouse-hook (re)installs: Windows can silently
+        // remove a low-level hook after a slow callback, and the
+        // guard reinstalls proactively every 60s; log it instead
+        // of failing silently.
+        let (hook_alive, hook_installs, _) = window_state::hook_status();
+        if !scrcpy_pids.is_empty()
+            && hook_installs != self.ui.hook_installs_logged
+        {
+            self.ui.hook_installs_logged = hook_installs;
+            if hook_alive {
+                self.log(
+                    LogLevel::Info,
+                    format!(
+                        "鼠标 hover/滚动隔离钩子已安装（第 {hook_installs} 次，每 60 秒主动重装防系统静默摘除）"
+                    ),
+                );
+            } else {
+                self.log(
+                    LogLevel::Warn,
+                    "鼠标 hover/滚动隔离钩子安装失败，将自动重试；期间 hover/滚动可能串屏，点击控制不受影响"
+                        .into(),
+                );
+            }
+        }
         // Track running scrcpy window rects every tick (500ms)
         // into the last-closed position table. Stopped cards are
         // not sampled: title matching could steal another

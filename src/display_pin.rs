@@ -1018,6 +1018,65 @@ Display #5 (activities from top to bottom):
     }
 
     #[test]
+    fn parses_legacy_mdisplayid_and_taskrecord() {
+        // Older Android / some OEM ROMs: `Display:` + mDisplayId=
+        // headers and TaskRecord lines instead of Display #/Task{.
+        let sample = "\
+Display: mDisplayId=0 rootTaskId=1
+  * TaskRecord{aaa #10 A=10100:com.android.launcher U=0 visible=true}
+Display: mDisplayId=7 rootTaskId=9
+  * TaskRecord{ccc #42 A=10200:com.example.video U=0 visible=true}
+    * Hist #0: ActivityRecord{ddd u0 com.example.video/.Main t42}
+";
+        let tasks = parse_tasks(sample);
+        assert!(tasks.iter().any(|t| t.package == "com.example.video"
+            && t.display_id == 7
+            && t.task_id == Some(42)));
+        assert!(settled_on(&tasks, "com.example.video", 7));
+    }
+
+    #[test]
+    fn visible_requested_is_not_visible_and_crlf_ok() {
+        // visibleRequested must not be read as visible; CRLF line
+        // endings (adb on some hosts) must not break parsing.
+        let sample = "Display #0 (activities from top to bottom):\r\n  * Task{aaa #77 type=standard A=10200:com.example.video U=0 visibleRequested=true visible=false sz=1}\r\nDisplay #5 (activities from top to bottom):\r\n  * Task{ccc #42 type=standard A=10200:com.example.video U=0 visible=true sz=1}\r\n";
+        let tasks = parse_tasks(sample);
+        assert!(stray_tasks(&tasks, "com.example.video", 5).is_empty());
+        assert!(settled_on(&tasks, "com.example.video", 5));
+    }
+
+    #[test]
+    fn truncated_or_empty_dump_yields_no_tasks() {
+        assert!(parse_tasks("").is_empty());
+        assert!(parse_tasks("Display #0 (activities").is_empty());
+        assert!(parse_tasks("error: device offline").is_empty());
+        // Header present but task line cut mid-way: no ghost task,
+        // and settled_on must be false rather than lying.
+        let tasks = parse_tasks(
+            "Display #5 (activities from top to bottom):\n  * Task{ccc #42 A=10200:com.exam",
+        );
+        assert!(!settled_on(&tasks, "com.example.video", 5));
+    }
+
+    #[test]
+    fn resumed_state_marks_foreground_without_visible_field() {
+        // ROMs that omit visible= on the Task line: state=RESUMED
+        // under the Hist line is the foreground signal.
+        let sample = "\
+Display #0 (activities from top to bottom):
+  * Task{aaa #77 type=standard A=10200:com.example.video U=0 sz=1}
+    * Hist #0: ActivityRecord{bbb u0 com.example.video/.Player t77}
+      state=RESUMED
+Display #5 (activities from top to bottom):
+  * Task{ccc #42 type=standard A=10200:com.example.video U=0 sz=1}
+    * Hist #0: ActivityRecord{ddd u0 com.example.video/.Main t42}
+      state=PAUSED
+";
+        let tasks = parse_tasks(sample);
+        assert_eq!(stray_tasks(&tasks, "com.example.video", 5).len(), 1);
+    }
+
+    #[test]
     fn later_dumpsys_sections_are_ignored() {
         let sample = "\
 Display #5 (activities from top to bottom):

@@ -180,34 +180,63 @@ pub fn screen_height() -> i32 {
 #[cfg(windows)]
 mod mouse_guard {
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
     use std::sync::RwLock;
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowRect,
-        GetWindowThreadProcessId, SetWindowsHookExW, TranslateMessage,
-        DispatchMessageW, UnhookWindowsHookEx, WindowFromPoint,
-        MSLLHOOKSTRUCT, MSG, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        CallNextHookEx, GetForegroundWindow, GetWindowRect,
+        GetWindowThreadProcessId, MsgWaitForMultipleObjects, PeekMessageW,
+        SetWindowsHookExW, TranslateMessage, DispatchMessageW,
+        UnhookWindowsHookEx, WindowFromPoint, HHOOK, MSLLHOOKSTRUCT, MSG,
+        PM_REMOVE, QS_ALLINPUT, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
         WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
-        WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
+        WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
         WM_XBUTTONUP,
     };
 
     static SCRCPY_PIDS: RwLock<Option<HashSet<u32>>> = RwLock::new(None);
     static HAS_PIDS: AtomicBool = AtomicBool::new(false);
     static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
+    /// True while a hook is believed installed. Windows can
+    /// silently remove a low-level hook whose callback exceeds
+    /// the LowLevelHooksTimeout (~300ms default) — typically
+    /// exactly when the machine is busiest. There is no API to
+    /// query whether the hook is still installed, so the hook
+    /// thread proactively reinstalls it on a short cycle (see
+    /// `REINSTALL_EVERY`); a silently-removed hook is therefore
+    /// restored within one cycle instead of staying dead.
+    static HOOK_ALIVE: AtomicBool = AtomicBool::new(false);
+    /// How many times the hook has been (re)installed; the UI
+    /// logs changes so a reinstall is observable, not silent.
+    static HOOK_INSTALLS: AtomicU32 = AtomicU32::new(0);
     /// Buttons currently held (bitmask), tracked from the hook's
     /// own button events so drags are exempt from hover filtering.
     static BUTTONS_DOWN: AtomicU32 = AtomicU32::new(0);
+    /// Monotonic ms of the last callback (diagnostics only).
+    static LAST_CALLBACK_MS: AtomicU64 = AtomicU64::new(0);
 
     const BTN_LEFT: u32 = 1;
     const BTN_RIGHT: u32 = 2;
     const BTN_MIDDLE: u32 = 4;
     const BTN_X: u32 = 8;
+    /// Proactive reinstall cycle. Reinstalling is unhook+hook on
+    /// the hook thread; the gap is sub-millisecond and only
+    /// hover/wheel filtering is briefly absent — clicks are
+    /// never filtered either way.
+    const REINSTALL_EVERY: Duration = Duration::from_secs(60);
+
+    fn now_ms() -> u64 {
+        use std::sync::OnceLock;
+        static BASE: OnceLock<Instant> = OnceLock::new();
+        BASE.get_or_init(Instant::now).elapsed().as_millis() as u64
+    }
 
     /// Update the set of scrcpy PIDs the guard protects and make
-    /// sure the hook thread is running. Called from the UI tick.
+    /// sure the hook thread is running. Called from the UI tick;
+    /// also acts as watchdog: if the hook thread died (install
+    /// failure / message loop exit), respawn it.
     pub fn update_scrcpy_pids(pids: &[u32]) {
         if let Ok(mut slot) = SCRCPY_PIDS.write() {
             *slot = Some(pids.iter().copied().collect());
@@ -218,28 +247,78 @@ mod mouse_guard {
         }
     }
 
-    fn hook_thread() {
+    /// (hook believed installed, total installs, ms since last
+    /// callback) for UI logging / diagnostics.
+    pub fn hook_status() -> (bool, u32, u64) {
+        (
+            HOOK_ALIVE.load(Ordering::Relaxed),
+            HOOK_INSTALLS.load(Ordering::Relaxed),
+            now_ms().saturating_sub(LAST_CALLBACK_MS.load(Ordering::Relaxed)),
+        )
+    }
+
+    fn install_hook() -> Option<HHOOK> {
         unsafe {
             let hmod = GetModuleHandleW(None).ok();
-            let hook = SetWindowsHookExW(
+            match SetWindowsHookExW(
                 WH_MOUSE_LL,
                 Some(mouse_proc),
                 hmod.map(|m| windows::Win32::Foundation::HINSTANCE(m.0)),
                 0,
-            );
-            let Ok(hook) = hook else {
-                HOOK_STARTED.store(false, Ordering::SeqCst);
-                return;
-            };
-            // Low-level hooks require a message loop on the
-            // installing thread.
-            let mut msg = MSG::default();
-            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
+            ) {
+                Ok(hook) => {
+                    HOOK_ALIVE.store(true, Ordering::Relaxed);
+                    HOOK_INSTALLS.fetch_add(1, Ordering::Relaxed);
+                    Some(hook)
+                }
+                Err(_) => {
+                    HOOK_ALIVE.store(false, Ordering::Relaxed);
+                    None
+                }
             }
-            let _ = UnhookWindowsHookEx(hook);
-            HOOK_STARTED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn hook_thread() {
+        // Low-level hooks require a message loop on the
+        // installing thread. The loop wakes at least every
+        // REINSTALL_EVERY/2 to reinstall the hook proactively
+        // (Windows may have silently removed it after a slow
+        // callback; see HOOK_ALIVE) and to retry a failed
+        // install. It never blocks on adb/dumpsys/UI work, so
+        // the callback thread is never the reason the hook
+        // times out.
+        let mut hook = install_hook();
+        let mut last_install = Instant::now();
+        unsafe {
+            loop {
+                let _ = MsgWaitForMultipleObjects(
+                    None,
+                    false,
+                    (REINSTALL_EVERY.as_millis() / 2) as u32,
+                    QS_ALLINPUT,
+                );
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    if msg.message == WM_QUIT {
+                        if let Some(h) = hook.take() {
+                            let _ = UnhookWindowsHookEx(h);
+                        }
+                        HOOK_ALIVE.store(false, Ordering::Relaxed);
+                        HOOK_STARTED.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+                if hook.is_none() || last_install.elapsed() >= REINSTALL_EVERY {
+                    if let Some(h) = hook.take() {
+                        let _ = UnhookWindowsHookEx(h);
+                    }
+                    hook = install_hook();
+                    last_install = Instant::now();
+                }
+            }
         }
     }
 
@@ -251,27 +330,37 @@ mod mouse_guard {
         unsafe {
             GetWindowThreadProcessId(hwnd, Some(&mut pid));
         }
+        // try_read, never read: the callback must not block
+        // (LowLevelHooksTimeout ~300ms; a blocked callback gets
+        // the hook silently removed). On contention we pass the
+        // event through — hover filtering briefly absent beats
+        // a dead hook.
         pid != 0
             && SCRCPY_PIDS
-                .read()
+                .try_read()
                 .ok()
                 .and_then(|slot| slot.as_ref().map(|set| set.contains(&pid)))
                 .unwrap_or(false)
     }
 
+    /// Callback budget: atomics + at most two Win32 queries
+    /// (GetForegroundWindow / WindowFromPoint /
+    /// GetWindowThreadProcessId), no allocation, no locking
+    /// waits, no I/O. Anything heavier belongs off this thread.
     unsafe extern "system" fn mouse_proc(
         code: i32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
         if code >= 0 && HAS_PIDS.load(Ordering::Relaxed) {
+            LAST_CALLBACK_MS.store(now_ms(), Ordering::Relaxed);
             let msg = wparam.0 as u32;
             // Track held buttons for the drag exemption. Button
             // events themselves are control: never swallowed,
             // never focus-eaten.
             let button_bit = match msg {
                 WM_LBUTTONDOWN | WM_LBUTTONUP => Some((BTN_LEFT, msg == WM_LBUTTONDOWN)),
-                WM_RBUTTONDOWN | WM_RBUTTONUP => Some((BTN_RIGHT, msg == WM_RBUTTONDOWN)),
+                WM_RBUTTONDOWN | WM_RBUTTONUP => Some((BTN_RIGHT, msg == WM_LBUTTONDOWN)),
                 WM_MBUTTONDOWN | WM_MBUTTONUP => {
                     Some((BTN_MIDDLE, msg == WM_MBUTTONDOWN))
                 }
@@ -323,7 +412,12 @@ mod mouse_guard {
 }
 
 #[cfg(windows)]
-pub use mouse_guard::update_scrcpy_pids;
+pub use mouse_guard::{hook_status, update_scrcpy_pids};
 
 #[cfg(not(windows))]
 pub fn update_scrcpy_pids(_pids: &[u32]) {}
+
+#[cfg(not(windows))]
+pub fn hook_status() -> (bool, u32, u64) {
+    (false, 0, 0)
+}
