@@ -4,11 +4,13 @@ Rust + GPUI + scrcpy/adb 的 Windows 10/11 x64 单文件 exe：多设备管理�
 已安装 App 获取与启动、多个 `new-display` 虚拟屏、无边框弹出、
 窗口位置记忆、WASAPI 全局音量锁定。无黑框（`windows_subsystem = "windows"`），
 scrcpy/adb/DLL 内嵌 exe。**单文件约束：除 exe 本身外不创建任何
-文件**——配置存注册表、图标只存内存、日志只复制到剪贴板；唯一例外
+文件**——配置存注册表、图标只存内存、日志只复制到剪贴板；例外
 是内嵌 scrcpy/adb/DLL 运行时（Windows 无法从内存加载 exe/DLL，
 scrcpy 也要从磁盘读 `scrcpy-server` 推送），运行时临时解压到
 `%TEMP%\ScrcpyGpuiManager-<pid>\`，退出时自动删除，崩溃残留
 下次启动清理。不写 exe 同目录、不写 APPDATA/LOCALAPPDATA。
+手机侧例外（用户已放行）：图标助手 dex 临时推到手机
+`/data/local/tmp/scrcpy-gpui-icons.dex`，用完立即删除。
 
 > UI 规格说明：任务描述的 `ui-prototype.html` 不在上传包中，包内是
 > React 版原型 `App.tsx`（1259 行）+ `index.css`（100 行），已原样存档在
@@ -21,11 +23,11 @@ scrcpy 也要从磁盘读 `scrcpy-server` 推送），运行时临时解压到
 
 | App.tsx 区域 | GPUI 组件 / 文件 |
 |---|---|
-| 顶栏：logo、标题、N个App运行中徽标、全局音量+锁定（可拖动滑杆）、恢复会话、复制日志、全部停止 | `src/app.rs::render_header`，分段式滑杆 `slider()` |
-| 左栏 232px：USB/WiFi 页签、设备卡、刷新、WiFi 连接/无线调试、指定设备盒 | `render_left` / `render_usb_tab` / `render_wifi_tab` |
-| 中间：已安装的App（搜索、状态图例、放大条目卡片） | `render_apps` / `render_app_cell`，单击选中、双击新虚拟屏启动（无动作按钮），每条目带状态徽标 |
+| 顶栏：logo、标题、N个App运行中徽标、全局音量+锁定（可拖动滑杆）、启动主屏幕、修改默认参数（弹窗）、全部停止 | `src/app.rs::render_header`，分段式滑杆 `slider()` |
+| 左栏 232px：USB/WiFi 页签、设备卡、刷新、WiFi 连接/无线调试、设备信息（总内存/存储/剪切板） | `render_left` / `render_usb_tab` / `render_wifi_tab` |
+| 中间：已安装的App（搜索、状态图例、放大条目卡片） | `render_apps` / `render_app_cell`，单击选中、双击新虚拟屏启动（无动作按钮），状态徽标+运行内存，运行中优先、最近使用排序，条目四周等距 |
 | 右栏 300px：当前启动App任务列表 | `render_right_tasks`，运行/排队窗口 + 外部启动的任务，单击选中/窗口置前、双击终止并从列表移除 |
-| 底部：仅日志，向上折叠展开高度=窗口 1/3 + 状态栏（投屏窗口/编码器/音量统计） | `render_footer`，日志行点击复制；顶栏/日志区「复制日志」复制纯文本到剪贴板，不建文件 |
+| 底部：仅日志，向上折叠展开高度=窗口 1/3 + 状态栏（投屏窗口/编码器/音量统计） | `render_footer`，日志行点击复制；日志区「复制日志」复制纯文本到剪贴板，不建文件 |
 | 无边框弹出窗口（原型模拟层） | 真实 scrcpy `--window-borderless` 原生窗口；位置/置顶由 `src/window_state.rs` Win32 跟踪 |
 | 配色/字体/圆角 | index.css 变量 → app.rs 顶部常量（bg #14161a、panel #1e2127、accent #4f9cf9 等） |
 
@@ -45,13 +47,17 @@ GPUI 无原生 range/text input：滑杆用 20 段定位 + 按住拖动跨段更
   任何文件，
   启动日志明确报错并回退到 exe 同目录/PATH 的 scrcpy/adb，不伪造二进制。
 - **App 图标**：包名 `pm list packages -3`；应用名
-  `scrcpy --list-apps`（≥3.0，真实本地化名称）；图标 `pm path` →
-  `adb exec-out cat` 把 APK 流式读入内存（不用 `adb pull`、不落盘、
-  不往手机推文件）→ 内存解 zip 提取图标，只做会话内内存缓存；
-  自适应图标把前景/背景位图在内存合成（108dp 层、居中裁 72dp），
-  纯 XML 矢量前景无位图时保留原型首字母彩色占位。
+  `scrcpy --list-apps`（≥3.0，真实本地化名称）。图标主路线是
+  内嵌图标助手 dex（`tools/icon-helper/`，源码+可复现构建脚本，
+  预编译 dex 5944 字节以 base64 文本提交、内嵌 exe，CI 无需 Android SDK）：经 stdin
+  流式推到手机 `/data/local/tmp/scrcpy-gpui-icons.dex`（PC 不建
+  文件），`app_process` 调 PackageManager 导出系统渲染图标
+  （自适应/主题图标原样，192×192 PNG 经 stdout 二进制协议回传
+  内存），用完删除手机临时 dex。dex 漏掉的走回退：`pm path` →
+  `adb exec-out cat` 把 APK 流式读入内存解 zip 提取（含自适应
+  前景/背景合成）。图标只做会话内内存缓存。
 - **无边框**：虚拟屏与主屏幕镜像都带 `--window-borderless`（去掉
-  Windows 标题栏，`params.borderless` 在注册表配置可改）。无标题栏
+  Windows 标题栏，`params.borderless` 在顶栏「修改默认参数」弹窗可改）。无标题栏
   操作：移动 Alt+左键拖动（scrcpy 原生）、缩放拖边缘、全屏 Alt+f、
   关闭 Alt+Shift+q、右侧任务列表双击终止，或顶栏「全部停止」。
 - **音量锁定**：WASAPI 按 PID 匹配音频会话
@@ -63,8 +69,9 @@ GPUI 无原生 range/text input：滑杆用 20 段定位 + 按住拖动跨段更
 - **单实例**：Named Mutex `Local\ScrcpyGpuiManager.SingleInstance`，
   重复启动按标题找已有窗口恢复并置前，然后退出。
 - **配置**：存注册表 `HKCU\Software\ScrcpyGpuiManager` 的
-  `ConfigJson` 值，不创建 config.json；保存指定设备、参数、窗口卡片与位置、
-  主窗口 bounds、音量与锁定。一键恢复只重建卡片与参数，不自动投屏。
+  `ConfigJson` 值，不创建 config.json；保存指定设备、全局默认参数
+  （顶栏「修改默认参数」弹窗编辑保存，后续启动统一使用）、窗口卡片
+  与位置、主窗口 bounds、音量与锁定、最近启动记录。
 - **子进程**：`CREATE_NO_WINDOW` 隐藏启动，stdout/stderr 逐行进日志，
   tick 回收已退出进程并同步卡片状态；退出杀全部 scrcpy 并
   `adb kill-server`。错误中文提示 + 原始日志（点击日志行复制）。
@@ -78,7 +85,8 @@ src/main.rs                 入口：单实例、运行时解压、GPUI 窗口�
 src/app.rs                  全部 GPUI UI 与状态机（对照原型布局）
 src/config.rs               配置类型与注册表存取（不建文件）
 src/device.rs               adb 设备/WiFi/无线调试、中文错误解释
-src/apps.rs                 用户 App 列表、名称、图标提取与缓存
+src/apps.rs                 用户 App 列表、名称、dex 图标+APK 回退、最近使用排序
+tools/icon-helper/          图标助手 dex 源码/预编译 dex/可复现构建脚本
 src/scrcpy.rs               运行时解压、参数拼装、子进程管理、版本判断
 src/window_state.rs         Win32 EnumWindows/GetWindowRect/置顶/置前
 src/volume.rs               WASAPI 按 PID 会话音量（批量枚举，工作线程合并）
@@ -129,11 +137,16 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
 
 ### 获取 App 并在虚拟屏启动
 
-1. 指定设备后点「获取该设备用户 App」（`pm list packages -3` +
-   名称/图标，图标内存缓存）。
+1. 指定设备后点中间「获取已安装的App」（`pm list packages -3` +
+   名称/图标，图标内存缓存）。左栏底部显示设备总内存/存储/
+   剪切板内容（Android 10+ 剪切板通常被系统限制读不到，会如实
+   显示原因；能读到时点击可复制到电脑剪贴板）。
 2. 搜索过滤，单击选中、双击在新虚拟屏启动（条目无动作按钮）。
    每条目显示状态徽标（未运行/主屏运行中/虚拟屏运行中·display N/
-   排队等待编码器/运行中·后台），运行中的排前面。
+   排队等待编码器/运行中·后台），运行中的排前面并显示占用内存
+   （RSS，约 3 秒刷新）；其余按最近使用排序（本程序启动记录优先，
+   其次设备 usagestats/recents，读不到时按名称）。条目 328px 宽、
+   四周 12px 等距。
 3. 双击条目：新建虚拟屏幕启动 App，以默认参数（默认竖屏
    `--new-display=1080x1920/320`，弹出窗口高度 = Windows 屏幕高度、
    宽度按竖屏比例 + `--window-borderless`
@@ -143,13 +156,14 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
    scrcpy 窗口置前，双击终止（停投屏窗口释放编码器 +
    `am force-stop`）并从列表移除；排队条目双击只移除排队、
    不误杀在别处运行的 App。
-4. 默认参数没有设置 UI：改注册表 `ConfigJson` 里的 `params`（分辨率/DPI/
-   帧率/码率/编码/音频/无边框等），重启生效；代码内固定默认竖屏
-   1080x1920/320、窗口高=屏幕高。
-5. 顶部全局音量（可拖动）+ 锁定控制全部窗口；「恢复会话」在顶栏；
-   底部仅日志，向上展开为窗口高度 1/3，点击任意日志行复制。
-   「📋 复制日志」（顶栏或日志区）把日志纯文本复制到剪贴板，
-   不创建 txt 文件，粘贴到任意位置保存由用户决定。
+4. 顶栏「⚙ 修改默认参数」弹窗编辑全局参数（分辨率/DPI/帧率/
+   码率/视频与音频编码/音频/无边框等开关/编码器上限），点保存
+   写入注册表，后续启动虚拟屏与主屏幕统一使用；已运行窗口
+   参数锁定不变。默认竖屏 1080x1920/320、窗口高=屏幕高。
+5. 顶部全局音量（可拖动）+ 锁定控制全部窗口；「▶ 启动主屏幕」
+   启动无边框主屏幕镜像（已运行时置前，不重复占编码器）；
+   底部仅日志，向上展开为窗口高度 1/3，点击任意日志行复制，
+   日志区「📋 复制日志」把日志纯文本复制到剪贴板，不建文件。
 
 ### 编码器占用锁定（保底两路视频播放）
 
@@ -188,9 +202,11 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
   无 Windows 工具链）。首次在 Windows/CI 构建若报 GPUI API 错误，
   优先核对 `src/app.rs`/`src/main.rs` 与该 rev 的 examples，
   或把 rev 换成你验证过的提交（gpui 与 gpui_platform 必须同 rev）。
-- **图标**：自适应图标（XML 前景/背景）、split APK 资源、加固包可能
-  提取不到位图，显示首字母占位；首次获取图标需逐个 pull APK，
-  App 多时较慢（后台进行，不阻塞 UI，之后走缓存）。
+- **图标**：dex 路线拿系统渲染图标，覆盖自适应/主题图标；
+  dex 失败时回退逐个流式拉 APK 提取（较慢，后台进行）。
+  两条路线都拿不到的显示首字母占位。dex 运行时行为需实机验证。
+- **剪切板**：Android 10+ 限制剪切板读取（仅前台 App/默认
+  输入法），shell 通常读不到，左栏会如实显示系统限制。
 - **音量**：WASAPI 会话在 scrcpy 实际出声后才出现，锁定同步靠
   tick 重试，刚启动的几秒内可能短暂不同步；`--no-audio` 的窗口
   无会话可调。
@@ -201,7 +217,6 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
   无边框窗口的置顶/最小化/关闭用任务列表与 scrcpy 快捷键完成。
 - **文本输入**：自绘输入框支持基本输入/退格，不支持 IME 组词与
   文本选择；中文窗口标题建议在注册表配置中预置或用英文。
-- **恢复会话**：按规格不自动投屏，只恢复卡片/参数/位置。
 
 ### 虚拟屏固定：禁止 App 跳回主屏幕
 
@@ -216,13 +231,13 @@ display 0。Android 没有给 shell「把任务锁死在某块屏」的 API，�
    `--no-vd-destroy-content`，关闭虚拟屏时其 App 被销毁而不是
    被系统搬回主屏。
 2. **识别虚拟屏 id**：启动前快照 `dumpsys activity displays`，
-   启动后约 250ms 轮询差分，优先绑定 App 任务实际所在的那个
+   启动后约 150ms 轮询差分，优先绑定 App 任务实际所在的那个
    新建 display（并发启动时旧版取最大 id 会绑错屏），单候选直接
    绑定，识别不到再用 App 任务所在的非零 display 兜底（display
    id 复用/部分 ROM 的 dumpsys 格式解析不到时旧版守护根本不启动）。
    绑定后立即校验 App 是否在该屏，不在就马上拉回。日志会报
    「已固定 … 到虚拟屏 display N」。
-3. **守护拉回**：每约 1 秒后台轮询 `dumpsys activity activities`，
+3. **守护拉回**：每约 0.5 秒后台轮询 `dumpsys activity activities`，
    检查该包名的**全部**任务：只要有前台任务（`visible=true` /
    `state=RESUMED`）落在虚拟屏之外就算跳转——包括 App 在主屏
    新开第二个任务、旧任务还留在虚拟屏的情况（旧版只看「有任务
@@ -230,8 +245,11 @@ display 0。Android 没有给 shell「把任务锁死在某块屏」的 API，�
    到弱：`cmd activity move-task-to-display` 等 → `am start
    --display <id> -f FLAG_ACTIVITY_NEW_TASK -n <launcher>` →
    `am start --display` → `cmd activity start-activity --display`
-   → `monkey --display` → 最后手段 force-stop 后在虚拟屏重拉
-   （会重置 App 状态，日志明示）。**每种手段都回读任务列表校验**
+   → `monkey --display`，全部是无损拉回（不杀进程、不重置
+   播放状态），逐个移动跳走的任务。**「重启到虚拟屏」
+   （force-stop 重拉）不是常规拉回手段**：默认禁用，只有用户在
+   「修改默认参数」里显式开启强制重启最后手段、无损手段全部
+   校验无效时才执行，日志明示。**每种手段都回读任务列表校验**
    是否真的落回虚拟屏才算成功：不少 ROM 接受 `am start --display`
    却把已有任务在主屏重新置前，旧版不校验、日志误报「已拉回」
    而 App 还在主屏（另一主因）。每次跳转与拉回结果都写日志；
@@ -239,7 +257,7 @@ display 0。Android 没有给 shell「把任务锁死在某块屏」的 API，�
    且 App 在其他虚拟屏时守护自动重新绑定。
 4. **局限（实话）**：这是应用层守护，不是系统硬锁。App 若显式以
    NEW_TASK 且不带 launch display 拉起新 Activity，或 ROM 在焦点
-   变化时搬任务，可能在主屏闪现一个守护周期（约 1 秒 + dumpsys
+   变化时搬任务，可能在主屏闪现一个守护周期（约 0.5 秒 + dumpsys
    耗时）后被拉回；真正硬锁需要系统/Root 级常驻组件，shell
    权限做不到。
 
@@ -279,4 +297,22 @@ scrcpy/adb/DLL 因 Windows 无法内存加载，临时解压到
 双击默认新虚拟屏启动。右侧新增「当前启动App」任务列表
 （300px）：运行/排队窗口 + 外部启动任务，状态/所在屏/编码器
 占用，单击选中并窗口置前，双击终止运行并从列表移除。
+`cargo check --target x86_64-pc-windows-msvc --tests` 零警告。
+
+第七轮（dex 图标 + 顶栏/左栏/排序/内存 + 极致锁定）：用户放行
+手机临时 dex，图标改设备端 dex 方案（自编极小 dex 5944 字节，
+源码/可复现构建在 `tools/icon-helper/`，预编译内嵌 exe，CI 不改
+workflow、无需 Android SDK；运行时 stdin 流式推手机
+`/data/local/tmp`，`app_process` 调 PackageManager 导出系统渲染
+图标，用完删除；失败回退拉 APK 提取）。顶栏「恢复会话」改
+「▶ 启动主屏幕」（无边框主镜像，已运行置前）；「复制日志」改
+「⚙ 修改默认参数」弹窗（全局参数可编辑，保存到注册表，后续
+启动统一使用）。删除左栏「当前指定设备」区块及死代码，左栏
+新增设备信息（总内存/可用、存储/可用、剪切板内容，读不到如实
+显示系统限制）。已安装 App 按最近使用排序（本程序启动记录存
+注册表优先，其次 usagestats/recents），条目 328px、四周 12px
+等距；运行中条目显示占用内存（RSS 约 3 秒刷新）。虚拟屏跳转
+锁定更极致：守护轮询约 0.5 秒、绑定轮询 150ms、逐个任务无损
+移动、校验等待缩短；force-stop「重启到虚拟屏」默认禁用、仅
+用户在参数弹窗显式开启才作最后手段。
 `cargo check --target x86_64-pc-windows-msvc --tests` 零警告。

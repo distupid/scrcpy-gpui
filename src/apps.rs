@@ -8,19 +8,25 @@
 //! without pulling APKs. If that is unavailable we fall back to a name
 //! derived from the package id.
 //!
-//! Icons: there is no adb API for launcher icons, and the single-file
-//! constraint forbids creating icon/APK files on disk. So the APK is
-//! streamed into memory (`adb exec-out cat`, no `adb pull`), opened as
-//! a zip from a `Cursor`, and the icon is kept as an in-memory
-//! `Arc<gpui::Image>` (the UI caches them per session only). Selection:
+//! Icons: primary route is the embedded icon-helper dex
+//! (`tools/icon-helper/`, source + reproducible build script there):
+//! pushed to the phone's `/data/local/tmp` (user-approved temp file,
+//! deleted after use) and run via `app_process`, it asks
+//! PackageManager for the system-rendered icon (adaptive/themed
+//! included) and streams PNGs back over stdout into memory.
+//! Fallback for anything the dex misses: the APK is streamed into
+//! memory (`adb exec-out cat`, no `adb pull`), opened as a zip from
+//! a `Cursor`. Either way icons live only as in-memory
+//! `Arc<gpui::Image>` (session cache); no PC file is created.
+//! Fallback selection:
 //! 1. a full raster `ic_launcher` / `ic_launcher_round` png/webp;
 //! 2. adaptive-icon foreground+background rasters composited in
 //!    memory (108dp layers, center 72dp crop, like the launcher);
 //! 3. foreground alone, center-cropped;
 //! 4. any other launcher raster (e.g. monochrome).
-//! Vector-drawable (XML) foregrounds cannot be rasterized here; those
-//! keep the colored initial-letter placeholder. No file is created on
-//! the PC and nothing is pushed to the phone.
+//! Vector-drawable (XML) foregrounds cannot be rasterized by the
+//! fallback; the dex route covers them. Remaining misses keep the
+//! colored initial-letter placeholder.
 
 use crate::device::{run_hidden, Adb};
 use gpui::{Image, ImageFormat};
@@ -290,6 +296,252 @@ pub fn ensure_icons(adb: &Adb, serial: &str, apps: &[UserApp]) -> Vec<(String, A
     done
 }
 
+/// Prebuilt icon-helper dex embedded in the exe (source and
+/// reproducible build: tools/icon-helper/). Stored base64 in the
+/// repo (the GitHub snapshot push is UTF-8 only, so the binary dex
+/// itself cannot be committed through it; `build.sh` regenerates
+/// both). Decoded in memory at runtime, pushed to the phone temp
+/// dir, deleted after use.
+static ICON_HELPER_DEX_B64: &str =
+    include_str!("../tools/icon-helper/icon-helper.dex.b64");
+
+fn decode_base64(text: &str) -> Option<Vec<u8>> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let clean: Vec<u8> = text.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
+    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
+    for chunk in clean.chunks(4) {
+        if chunk.len() < 2 {
+            return None;
+        }
+        let mut acc: u32 = 0;
+        let mut pad = 0;
+        for &c in chunk {
+            acc <<= 6;
+            if c == b'=' {
+                pad += 1;
+            } else {
+                acc |= val(c)?;
+            }
+        }
+        acc <<= 6 * (4 - chunk.len());
+        out.push((acc >> 16) as u8);
+        if pad < 2 && chunk.len() > 2 {
+            out.push((acc >> 8) as u8);
+        }
+        if pad < 1 && chunk.len() > 3 {
+            out.push(acc as u8);
+        }
+    }
+    Some(out)
+}
+const ICON_HELPER_REMOTE: &str = "/data/local/tmp/scrcpy-gpui-icons.dex";
+
+/// Parse the icon-helper stdout protocol:
+/// magic "SGPI", i32 version, i32 count, then per icon
+/// writeUTF(package), i32 png_len, png bytes (big-endian, Java
+/// DataOutputStream). Anything malformed yields what parsed so far.
+pub fn parse_icon_protocol(bytes: &[u8]) -> Vec<(String, Arc<Image>)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+        let slice = bytes.get(*pos..*pos + n)?;
+        *pos += n;
+        Some(slice)
+    };
+    let Some(magic) = take(&mut pos, 4) else { return out };
+    if magic != b"SGPI" {
+        return out;
+    }
+    let Some(ver) = take(&mut pos, 4) else { return out };
+    if i32::from_be_bytes(ver.try_into().unwrap()) != 1 {
+        return out;
+    }
+    let Some(count) = take(&mut pos, 4) else { return out };
+    let count = i32::from_be_bytes(count.try_into().unwrap()).max(0) as usize;
+    for _ in 0..count {
+        let Some(len) = take(&mut pos, 2) else { break };
+        let name_len = u16::from_be_bytes(len.try_into().unwrap()) as usize;
+        let Some(name) = take(&mut pos, name_len) else { break };
+        let Ok(package) = std::str::from_utf8(name) else { break };
+        let package = package.to_string();
+        let Some(len) = take(&mut pos, 4) else { break };
+        let png_len = i32::from_be_bytes(len.try_into().unwrap());
+        if png_len <= 0 {
+            continue;
+        }
+        let Some(png) = take(&mut pos, png_len as usize) else { break };
+        out.push((
+            package,
+            Arc::new(Image::from_bytes(ImageFormat::PNG, png.to_vec())),
+        ));
+    }
+    out
+}
+
+/// Icons via the on-device dex helper: push dex (stdin stream, no
+/// PC file), run with app_process, parse stdout, delete the phone
+/// temp file. Errors are returned for logging; caller falls back
+/// to APK extraction.
+pub fn ensure_icons_dex(
+    adb: &Adb,
+    serial: &str,
+    packages: &[String],
+) -> Result<Vec<(String, Arc<Image>)>, String> {
+    if packages.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dex = decode_base64(ICON_HELPER_DEX_B64)
+        .filter(|d| d.len() >= 100 && &d[..3] == b"dex")
+        .ok_or_else(|| "内嵌图标 dex 缺失/无效，改用拉 APK 提取图标".to_string())?;
+    adb.push_bytes(serial, ICON_HELPER_REMOTE, &dex)?;
+    let cmdline = format!(
+        "CLASSPATH={ICON_HELPER_REMOTE} app_process /system/bin com.scrcpygpui.IconHelper {}",
+        packages.join(" ")
+    );
+    let result = adb.exec_out_cmd(serial, &cmdline);
+    // Always remove the phone temp file, success or failure.
+    let _ = adb.shell(serial, &["rm", "-f", ICON_HELPER_REMOTE]);
+    let bytes = result?;
+    let icons = parse_icon_protocol(&bytes);
+    if icons.is_empty() {
+        return Err(format!(
+            "图标 dex 未返回图标（stdout {} 字节），改用拉 APK 提取",
+            bytes.len()
+        ));
+    }
+    Ok(icons)
+}
+
+/// All missing icons: dex first (system-rendered, fast), APK
+/// extraction fallback for the rest. Returns (icons, log lines).
+pub fn ensure_icons_all(
+    adb: &Adb,
+    serial: &str,
+    apps: &[UserApp],
+) -> (Vec<(String, Arc<Image>)>, Vec<String>) {
+    let missing: Vec<UserApp> = apps.iter().filter(|a| a.icon.is_none()).cloned().collect();
+    if missing.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
+    let mut log = Vec::new();
+    let packages: Vec<String> = missing.iter().map(|a| a.package.clone()).collect();
+    let mut done: Vec<(String, Arc<Image>)> = Vec::new();
+    match ensure_icons_dex(adb, serial, &packages) {
+        Ok(icons) => {
+            log.push(format!(
+                "图标 dex 已导出 {} 个系统渲染图标（手机临时 dex 用完已删除）",
+                icons.len()
+            ));
+            done = icons;
+        }
+        Err(e) => log.push(e),
+    }
+    let have: std::collections::HashSet<&str> =
+        done.iter().map(|(p, _)| p.as_str()).collect();
+    let rest: Vec<UserApp> = missing
+        .into_iter()
+        .filter(|a| !have.contains(a.package.as_str()))
+        .collect();
+    if !rest.is_empty() {
+        let fallback = ensure_icons(adb, serial, &rest);
+        if !fallback.is_empty() {
+            log.push(format!("拉 APK 补提取 {} 个图标", fallback.len()));
+        }
+        done.extend(fallback);
+    }
+    (done, log)
+}
+
+/// Recent-use order from the device, most recent first.
+/// Sources, merged: `dumpsys usagestats` lastTimeUsed per package
+/// (needs usage-access on some ROMs; shell often can read it),
+/// then `dumpsys activity recents` task order. Empty when both
+/// are unreadable — caller falls back to this tool's launch record.
+pub fn fetch_recent_order(adb: &Adb, serial: &str) -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    if let Ok(out) = adb.shell(serial, &["dumpsys", "usagestats"]) {
+        order = parse_usagestats(&out.stdout);
+    }
+    if let Ok(out) = adb.shell(serial, &["dumpsys", "activity", "recents"]) {
+        for pkg in parse_recents(&out.stdout) {
+            if !order.contains(&pkg) {
+                order.push(pkg);
+            }
+        }
+    }
+    order
+}
+
+/// Parse usagestats: entries like
+/// `package=com.example lastTimeUsed="2026-12-21 08:00:00"` or
+/// `lastTimeUsed=1766000000000`. Sorted by lastTimeUsed desc;
+/// string timestamps sort lexicographically in the same format.
+pub fn parse_usagestats(stdout: &str) -> Vec<String> {
+    let mut entries: Vec<(String, String)> = Vec::new(); // (last_used, package)
+    for line in stdout.lines() {
+        let Some(pkg_pos) = line.find("package=") else { continue };
+        let rest = &line[pkg_pos + "package=".len()..];
+        let package: String = rest
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '_')
+            .collect();
+        if !package.contains('.') {
+            continue;
+        }
+        let Some(used_pos) = line.find("lastTimeUsed=") else { continue };
+        let used_rest = &line[used_pos + "lastTimeUsed=".len()..];
+        let used: String = used_rest
+            .trim_start_matches('"')
+            .chars()
+            .take_while(|c| *c != '"' && *c != '}')
+            .collect();
+        let used = used.trim().to_string();
+        if used.is_empty() || used == "0" {
+            continue;
+        }
+        match entries.iter_mut().find(|(_, p)| *p == package) {
+            Some(slot) => {
+                if used > slot.0 {
+                    slot.0 = used;
+                }
+            }
+            None => entries.push((used, package)),
+        }
+    }
+    entries.sort_by(|a, b| b.0.cmp(&a.0));
+    entries.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Parse recents: `Intent { ... cmp=com.example/.Main ... }` /
+/// `realActivity=com.example/.Main` in task order (most recent
+/// task first as printed).
+pub fn parse_recents(stdout: &str) -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    for line in stdout.lines() {
+        for key in ["cmp=", "realActivity=", "baseIntent="] {
+            let Some(pos) = line.find(key) else { continue };
+            let rest = &line[pos + key.len()..];
+            let Some(slash) = rest.find('/') else { continue };
+            let package = &rest[..slash];
+            let package = package.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '.' && c != '_');
+            if package.contains('.') && !order.iter().any(|p| p == package) {
+                order.push(package.to_string());
+            }
+            break;
+        }
+    }
+    order
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,5 +588,38 @@ mod tests {
             Some(Layer::Background)
         );
         assert_eq!(classify("res/mipmap/ic_launcher.xml"), None);
+    }
+
+    #[test]
+    fn icon_protocol_roundtrip() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"SGPI");
+        bytes.extend_from_slice(&1i32.to_be_bytes());
+        bytes.extend_from_slice(&1i32.to_be_bytes());
+        let pkg = "com.example.video";
+        bytes.extend_from_slice(&(pkg.len() as u16).to_be_bytes());
+        bytes.extend_from_slice(pkg.as_bytes());
+        let png = png_bytes(4, 4, [255, 0, 0, 255]);
+        bytes.extend_from_slice(&(png.len() as i32).to_be_bytes());
+        bytes.extend_from_slice(&png);
+        let icons = parse_icon_protocol(&bytes);
+        assert_eq!(icons.len(), 1);
+        assert_eq!(icons[0].0, pkg);
+        assert!(parse_icon_protocol(b"junk").is_empty());
+    }
+
+    #[test]
+    fn embedded_dex_base64_decodes() {
+        let dex = decode_base64(ICON_HELPER_DEX_B64).expect("b64");
+        assert_eq!(&dex[..4], b"dex\n");
+        assert!(dex.len() > 1000);
+    }
+
+    #[test]
+    fn recent_order_parsing() {
+        let usage = "package=com.a.app lastTimeUsed=\"2026-12-20 10:00:00\"\npackage=com.b.app lastTimeUsed=\"2026-12-21 08:00:00\"\n";
+        assert_eq!(parse_usagestats(usage), vec!["com.b.app", "com.a.app"]);
+        let recents = "Intent { cmp=com.c.app/.Main }\nrealActivity=com.a.app/.Home\n";
+        assert_eq!(parse_recents(recents), vec!["com.c.app", "com.a.app"]);
     }
 }

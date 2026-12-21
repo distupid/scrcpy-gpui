@@ -9,10 +9,11 @@ use serde::{Deserialize, Serialize};
 
 pub const APP_TITLE: &str = "Scrcpy GPUI Manager";
 
-/// Default launch parameters. There is no parameter-settings UI:
-/// edit `params` in the registry `ConfigJson` value to change them
-/// (defaults are the portrait 1080x1920/320, window height = screen
-/// height).
+/// Global launch parameters, edited via the header
+/// 「修改默认参数」 popup and saved to the registry `ConfigJson`
+/// value (defaults are the portrait 1080x1920/320, window height =
+/// screen height). Every new launch (virtual display or main
+/// mirror) uses these; already-running windows keep locked params.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Params {
@@ -150,6 +151,15 @@ pub struct AppConfig {
     /// a new session's frame area is capped at 1920 * this value, so
     /// portrait 1080x1920 passes untouched at the default 1080.
     pub encoder_max_height: u32,
+    /// Packages this tool launched, most recent first. Fallback
+    /// recent-use ordering when the device usage stats are unreadable.
+    pub recent_apps: Vec<String>,
+    /// Allow the pin guard's destructive last resort (force-stop +
+    /// relaunch on the virtual display) when every lossless
+    /// pull-back mechanism is verified ineffective. Default off:
+    /// restarting the app to the virtual display must not be the
+    /// routine pull-back (it resets app state / playback).
+    pub pin_force_restart: bool,
 }
 
 impl Default for AppConfig {
@@ -170,6 +180,8 @@ impl Default for AppConfig {
             encoder_limit: 2,
             encoder_bitrate_cap_mbps: 8,
             encoder_max_height: 1080,
+            recent_apps: Vec::new(),
+            pin_force_restart: false,
         }
     }
 }

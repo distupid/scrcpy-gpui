@@ -39,10 +39,9 @@
 //! Limitation: an app that explicitly starts a new activity with
 //! FLAG_ACTIVITY_NEW_TASK and no launch display, or a ROM that moves
 //! tasks on focus change, can still flash on the main display for one
-//! guard interval (~1s + dumpsys time) before being pulled back.
+//! guard interval (~0.5s + dumpsys time) before being pulled back.
 //! There is no shell-level hard lock; that would need a privileged
-//! (system/root) helper. The last-resort force-stop relaunch loses
-//! the app's in-memory state (most video apps resume playback).
+//! (system/root) helper.
 
 use crate::device::Adb;
 use std::collections::HashSet;
@@ -356,7 +355,7 @@ fn attempt_verified(
     args: &[&str],
 ) -> bool {
     let _ = adb.shell(serial, args);
-    std::thread::sleep(std::time::Duration::from_millis(300));
+    std::thread::sleep(std::time::Duration::from_millis(150));
     let tasks = fetch_tasks(adb, serial);
     if !tasks.iter().any(|t| t.package == package) {
         return true; // app exited; nothing left to pin
@@ -364,19 +363,28 @@ fn attempt_verified(
     settled_on(&tasks, package, display_id)
 }
 
-/// Pull `package`'s task(s) back onto `display_id`, verifying each
-/// mechanism. Returns a short description of what actually worked.
+/// Pull `package`'s task(s) back onto `display_id` with lossless
+/// mechanisms only, verifying each one. `task_ids` are every stray
+/// task (a second foreground task on the main display is moved
+/// itself, not just re-fronting the old virtual-display task).
+/// Force-stop + relaunch ("重启到虚拟屏") resets app state and is
+/// never the routine pull-back: it runs only when
+/// `allow_force_restart` is explicitly enabled by the user.
+/// Returns a short description of what actually worked.
 pub fn pull_back(
     adb: &Adb,
     serial: &str,
     package: &str,
-    task_id: Option<u32>,
+    task_ids: &[u32],
     display_id: u32,
+    allow_force_restart: bool,
 ) -> Result<String, String> {
     let disp = display_id.to_string();
-    if let Some(task) = task_id {
+    // 1) Direct task move (lossless, keeps playback state): try
+    //    every stray task; a mechanism counts only when the whole
+    //    package verifies settled on the pinned display.
+    for task in task_ids {
         let task_s = task.to_string();
-        // ROMs that expose a direct move (Android 14+ / vendor builds).
         for args in [
             vec!["cmd", "activity", "move-task-to-display", &task_s, &disp],
             vec!["cmd", "activity", "task", "move-to-display", &task_s, &disp],
@@ -384,110 +392,88 @@ pub fn pull_back(
         ] {
             if attempt_verified(adb, serial, package, display_id, &args) {
                 return Ok(format!(
-                    "move-task-to-display task {task} -> display {display_id}（已校验）"
+                    "move-task-to-display task {task} -> display {display_id}（无损，已校验）"
                 ));
             }
         }
     }
     if let Some(component) = resolve_launcher(adb, serial, package) {
-        // FLAG_ACTIVITY_NEW_TASK (0x10000000) + launch display: the
-        // task is (re)created on the target display instead of the
-        // existing main-display task merely being re-fronted there.
+        // 2) Re-front / re-create the task on the target display
+        //    without killing the process. NEW_TASK (0x10000000)
+        //    first; CLEAR_TOP (0x04000000) variant next.
         for (label, args) in [
             (
                 "am start --display + NEW_TASK",
                 vec![
-                    "am",
-                    "start",
-                    "--display",
-                    &disp,
-                    "-f",
-                    "0x10000000",
-                    "-a",
-                    "android.intent.action.MAIN",
-                    "-c",
-                    "android.intent.category.LAUNCHER",
-                    "-n",
-                    &component,
+                    "am", "start", "--display", &disp, "-f", "0x10000000",
+                    "-a", "android.intent.action.MAIN",
+                    "-c", "android.intent.category.LAUNCHER",
+                    "-n", &component,
+                ],
+            ),
+            (
+                "am start --display + NEW_TASK|CLEAR_TOP",
+                vec![
+                    "am", "start", "--display", &disp, "-f", "0x14000000",
+                    "-a", "android.intent.action.MAIN",
+                    "-c", "android.intent.category.LAUNCHER",
+                    "-n", &component,
                 ],
             ),
             (
                 "am start --display",
                 vec![
-                    "am",
-                    "start",
-                    "--display",
-                    &disp,
-                    "-a",
-                    "android.intent.action.MAIN",
-                    "-c",
-                    "android.intent.category.LAUNCHER",
-                    "-n",
-                    &component,
+                    "am", "start", "--display", &disp,
+                    "-a", "android.intent.action.MAIN",
+                    "-c", "android.intent.category.LAUNCHER",
+                    "-n", &component,
                 ],
             ),
             (
                 "cmd activity start-activity --display",
                 vec![
-                    "cmd",
-                    "activity",
-                    "start-activity",
-                    "--display",
-                    &disp,
-                    "-a",
-                    "android.intent.action.MAIN",
-                    "-c",
-                    "android.intent.category.LAUNCHER",
-                    "-n",
-                    &component,
+                    "cmd", "activity", "start-activity", "--display", &disp,
+                    "-a", "android.intent.action.MAIN",
+                    "-c", "android.intent.category.LAUNCHER",
+                    "-n", &component,
                 ],
             ),
         ] {
             if attempt_verified(adb, serial, package, display_id, &args) {
-                return Ok(format!("{label} {display_id} -n {component}（已校验）"));
+                return Ok(format!("{label} {display_id} -n {component}（无损，已校验）"));
             }
         }
         // Monkey with display (some ROMs honour it).
         let args = [
-            "monkey",
-            "-p",
-            package,
-            "-c",
-            "android.intent.category.LAUNCHER",
-            "--display",
-            &disp,
-            "1",
+            "monkey", "-p", package,
+            "-c", "android.intent.category.LAUNCHER",
+            "--display", &disp, "1",
         ];
         if attempt_verified(adb, serial, package, display_id, &args) {
-            return Ok(format!("monkey --display {display_id} -p {package}（已校验）"));
+            return Ok(format!("monkey --display {display_id} -p {package}（无损，已校验）"));
         }
-        // Last resort, strongest shell means: force-stop so no task
-        // can be reused, then relaunch born on the virtual display
-        // (same trick as scrcpy --start-app=+). Loses in-memory app
-        // state; only reached when every non-destructive mechanism
-        // was verified ineffective.
-        let _ = adb.shell(serial, &["am", "force-stop", package]);
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let args = [
-            "am",
-            "start",
-            "--display",
-            &disp,
-            "-a",
-            "android.intent.action.MAIN",
-            "-c",
-            "android.intent.category.LAUNCHER",
-            "-n",
-            &component,
-        ];
-        if attempt_verified(adb, serial, package, display_id, &args) {
-            return Ok(format!(
-                "强制重启拉回（force-stop + am start --display {display_id}，已校验；App 状态已重置）"
-            ));
+        // 3) Destructive last resort, ONLY when explicitly enabled:
+        //    force-stop + relaunch born on the virtual display.
+        //    Default off — restarting to the virtual display must
+        //    not be how a jump is routinely fixed.
+        if allow_force_restart {
+            let _ = adb.shell(serial, &["am", "force-stop", package]);
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let args = [
+                "am", "start", "--display", &disp,
+                "-a", "android.intent.action.MAIN",
+                "-c", "android.intent.category.LAUNCHER",
+                "-n", &component,
+            ];
+            if attempt_verified(adb, serial, package, display_id, &args) {
+                return Ok(format!(
+                    "强制重启拉回（force-stop + am start --display {display_id}，已校验；App 状态已重置，用户已启用此最后手段）"
+                ));
+            }
         }
     }
     Err(format!(
-        "无法把 {package} 拉回虚拟屏 display {display_id}（所有 shell 手段均已尝试并校验无效，ROM 拒绝）"
+        "无法无损把 {package} 拉回虚拟屏 display {display_id}（move-task/am start/monkey 均已尝试并校验无效，ROM 拒绝；未执行重启到虚拟屏，如需可在「修改默认参数」里开启强制重启最后手段）"
     ))
 }
 

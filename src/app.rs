@@ -4,7 +4,7 @@
 
 use crate::apps::{self, UserApp};
 use crate::config::{self, AppConfig, CardKind, Params, WindowCard, APP_TITLE};
-use crate::device::{explain_error_zh, Adb, Device};
+use crate::device::{explain_error_zh, fmt_kb, Adb, Device, DeviceInfo};
 use crate::scrcpy::{self, ProcessManager, Runtime};
 use crate::{display_pin, volume, window_state};
 use gpui::{
@@ -58,18 +58,47 @@ struct LogLine {
 enum Field {
     Wifi,
     Search,
+    ParamResW,
+    ParamResH,
+    ParamDpi,
+    ParamFps,
+    ParamBitrate,
+    ParamAudioBitrate,
+    ParamTitle,
+}
+
+/// Draft state for the 「修改默认参数」 popup: numeric fields are
+/// edited as text and parsed/clamped on save; toggles/cycles edit
+/// `params` directly. Cancel discards the whole draft.
+struct ParamsDraft {
+    params: Params,
+    res_w: String,
+    res_h: String,
+    dpi: String,
+    fps: String,
+    bitrate: String,
+    audio_bitrate: String,
+    title: String,
+    encoder_limit: u32,
+    pin_force_restart: bool,
 }
 
 enum UiEvent {
-    RunningApps(HashSet<String>, Vec<(String, u32)>, String),
+    RunningApps(
+        HashSet<String>,
+        Vec<(String, u32)>,
+        HashMap<String, u64>,
+        String,
+    ),
+    DeviceInfo(DeviceInfo, String),
     AppShell(Result<String, String>),
     PinLog(Option<u64>, String, bool), // (card_id, message, is_error); empty message = guard done
     DisplayPinned(u64, u32), // card_id, virtual display id
     Devices(Result<Vec<Device>, String>),
     WifiConnected(Result<String, String>, String),
     Wireless(Result<(String, Vec<String>), String>),
-    Apps(Result<(Vec<UserApp>, Vec<String>), String>, String),
-    Icons(Vec<(String, Arc<Image>)>),
+    Apps(Result<(Vec<UserApp>, Vec<String>), String>, String, Vec<String>),
+    Icons(Vec<(String, Arc<Image>)>, Vec<String>),
 }
 
 fn now_hms() -> String {
@@ -118,7 +147,6 @@ pub struct AppView {
     proc_log_tx: Sender<(u64, String)>,
     proc_log_rx: Receiver<(u64, String)>,
     tick_count: u64,
-    snapshot: Option<Vec<WindowCard>>,
     scrcpy_version_label: String,
     adb_version_label: String,
     dirty_config: bool,
@@ -144,6 +172,17 @@ pub struct AppView {
     /// Session-only in-memory icon cache: "serial|package" -> icon.
     /// Icons are never written to disk (single-file constraint).
     icon_cache: HashMap<String, Arc<Image>>,
+    /// Left-column device facts (RAM/storage/clipboard).
+    device_info: Option<DeviceInfo>,
+    device_info_for: Option<String>,
+    fetching_device_info: bool,
+    /// package -> RSS KB for running apps (memory badge, ~3s poll).
+    app_memory_kb: HashMap<String, u64>,
+    /// Device recent-use order (usagestats/recents), most recent
+    /// first; merged with cfg.recent_apps for grid ordering.
+    recent_order: Vec<String>,
+    /// 「修改默认参数」 popup draft, None when closed.
+    params_draft: Option<ParamsDraft>,
 }
 
 impl AppView {
@@ -220,7 +259,6 @@ impl AppView {
             proc_log_tx,
             proc_log_rx,
             tick_count: 0,
-            snapshot: None,
             scrcpy_version_label,
             adb_version_label,
             dirty_config: false,
@@ -233,6 +271,12 @@ impl AppView {
             pin_cooldown: HashMap::new(),
             vol_tx,
             icon_cache: HashMap::new(),
+            device_info: None,
+            device_info_for: None,
+            fetching_device_info: false,
+            app_memory_kb: HashMap::new(),
+            recent_order: Vec::new(),
+            params_draft: None,
         };
         for line in startup_logs {
             view.log(LogLevel::Warn, line);
@@ -373,7 +417,8 @@ impl AppView {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
             let result = apps::fetch_user_apps(&adb, &scrcpy_exe, &serial);
-            let _ = tx.send(UiEvent::Apps(result, serial));
+            let recent = apps::fetch_recent_order(&adb, &serial);
+            let _ = tx.send(UiEvent::Apps(result, serial, recent));
         });
     }
 
@@ -633,13 +678,14 @@ impl AppView {
         before: HashSet<u32>,
         taken: HashSet<u32>,
     ) {
+        let allow_force_restart = self.cfg.pin_force_restart;
         let adb = Adb::new(self.runtime.adb.clone());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            // ~250ms polls for up to ~15s: bind as soon as the
-            // display exists instead of sleeping a fixed 500ms+.
-            for attempt in 0..60 {
-                std::thread::sleep(Duration::from_millis(250));
+            // ~150ms polls for up to ~15s: bind as soon as the
+            // display exists (tighter binding = less jump window).
+            for attempt in 0..100 {
+                std::thread::sleep(Duration::from_millis(150));
                 let now = display_pin::list_display_ids(&adb, &serial);
                 let tasks = display_pin::fetch_tasks(&adb, &serial);
                 let app_displays: Vec<u32> = tasks
@@ -689,17 +735,29 @@ impl AppView {
                 {
                     let _ = tx.send(UiEvent::PinLog(
                         Some(card_id),
-                        format!("{package} 已固定在虚拟屏 display {display_id}，守护中（约 1 秒轮询，跳回主屏将自动拉回）"),
+                        format!("{package} 已固定在虚拟屏 display {display_id}，守护中（约 0.5 秒轮询，跳回主屏将无损拉回，不重启 App）"),
                         false,
                     ));
                 } else {
-                    let task_id = stray.first().and_then(|t| t.task_id).or_else(|| {
-                        tasks
+                    let mut task_ids: Vec<u32> =
+                        stray.iter().filter_map(|t| t.task_id).collect();
+                    if task_ids.is_empty() {
+                        if let Some(id) = tasks
                             .iter()
                             .find(|t| t.package == package)
                             .and_then(|t| t.task_id)
-                    });
-                    match display_pin::pull_back(&adb, &serial, &package, task_id, display_id)
+                        {
+                            task_ids.push(id);
+                        }
+                    }
+                    match display_pin::pull_back(
+                        &adb,
+                        &serial,
+                        &package,
+                        &task_ids,
+                        display_id,
+                        allow_force_restart,
+                    )
                     {
                         Ok(how) => {
                             let _ = tx.send(UiEvent::PinLog(
@@ -719,13 +777,13 @@ impl AppView {
             }
             let _ = tx.send(UiEvent::PinLog(
                 Some(card_id),
-                format!("未能识别 {package} 的虚拟屏 display id，守护未启动（App 仍由 --start-app=+ 启动在虚拟屏；若发生跳转请复制日志反馈）"),
+                format!("未能识别 {package} 的虚拟屏 display id，守护未启动（App 仍由 --start-app=+ 启动在虚拟屏；若发生跳转请展开日志反馈）"),
                 true,
             ));
         });
     }
 
-    /// Guard poll (background, ~1s): every pinned card's app must
+    /// Guard poll (background, ~0.5s): every pinned card's app must
     /// stay on its virtual display. A foreground task of the package
     /// on any other display counts as a jump — including a second
     /// task opened on the main display while the old task remains on
@@ -765,6 +823,7 @@ impl AppView {
             return;
         }
         self.pin_check_in_flight = true;
+        let allow_force_restart = self.cfg.pin_force_restart;
         let adb = Adb::new(self.runtime.adb.clone());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -824,8 +883,16 @@ impl AppView {
                         v.dedup();
                         v.iter().map(|d| d.to_string()).collect()
                     };
-                    let task_id = stray.first().and_then(|t| t.task_id);
-                    match display_pin::pull_back(&adb, &serial, package, task_id, *display_id)
+                    let task_ids: Vec<u32> =
+                        stray.iter().filter_map(|t| t.task_id).collect();
+                    match display_pin::pull_back(
+                        &adb,
+                        &serial,
+                        package,
+                        &task_ids,
+                        *display_id,
+                        allow_force_restart,
+                    )
                     {
                         Ok(how) => {
                             let _ = tx.send(UiEvent::PinLog(
@@ -925,7 +992,148 @@ impl AppView {
             params,
             ..WindowCard::default()
         };
+        self.record_recent_launch(package);
         self.add_card(card, true);
+    }
+
+    /// Remember this tool's own launches (most recent first) as the
+    /// recent-use ordering fallback; persisted in the registry.
+    fn record_recent_launch(&mut self, package: &str) {
+        self.cfg.recent_apps.retain(|p| p != package);
+        self.cfg.recent_apps.insert(0, package.to_string());
+        self.cfg.recent_apps.truncate(100);
+        self.mark_dirty();
+    }
+
+    /// 顶栏「启动主屏幕」: main-screen mirror (borderless, global
+    /// params). Reuses the existing main card for the designated
+    /// device; if it is already running, bring its window to front
+    /// instead of starting a second encoder session.
+    fn launch_main_screen(&mut self) {
+        let Some(serial) = self.designated_serial() else {
+            self.log(LogLevel::Warn, "请先在左侧指定一台设备。".into());
+            return;
+        };
+        if let Some(card) = self
+            .cfg
+            .cards
+            .iter()
+            .find(|c| c.kind == CardKind::Main && c.serial == serial)
+            .cloned()
+        {
+            if let Some(pid) = self.procs.pid_of(card.id) {
+                window_state::bring_to_front(Some(pid), &card.title);
+                self.status = "主屏幕镜像已在运行，已置前".into();
+                return;
+            }
+            // Refresh params from the global defaults before start.
+            if let Some(slot) = self.cfg.cards.iter_mut().find(|c| c.id == card.id) {
+                slot.params = self.cfg.params.clone();
+                slot.borderless = self.cfg.params.borderless;
+                slot.encoder_queued = false;
+            }
+            self.start_card(card.id);
+            return;
+        }
+        let params = self.cfg.params.clone();
+        let (win_w, win_h) = Self::portrait_window_size(&params);
+        let card = WindowCard {
+            kind: CardKind::Main,
+            title: "主屏幕".into(),
+            serial,
+            device_name: self.designated_name(),
+            app_name: None,
+            package: None,
+            borderless: params.borderless,
+            pinned: params.always_on_top,
+            x: 700,
+            y: 0,
+            w: win_w,
+            h: win_h,
+            params,
+            ..WindowCard::default()
+        };
+        self.add_card(card, true);
+    }
+
+    // ---------- 修改默认参数 popup ----------
+    fn open_params_popup(&mut self) {
+        let p = self.cfg.params.clone();
+        self.params_draft = Some(ParamsDraft {
+            res_w: p.res_w.to_string(),
+            res_h: p.res_h.to_string(),
+            dpi: p.dpi.to_string(),
+            fps: p.fps.to_string(),
+            bitrate: p.bitrate_mbps.to_string(),
+            audio_bitrate: p.audio_bitrate_kbps.to_string(),
+            title: p.title.clone(),
+            encoder_limit: self.cfg.encoder_limit,
+            pin_force_restart: self.cfg.pin_force_restart,
+            params: p,
+        });
+    }
+
+    fn save_params_popup(&mut self) {
+        let Some(draft) = self.params_draft.take() else {
+            return;
+        };
+        let parse = |text: &str, fallback: u32, lo: u32, hi: u32| {
+            text.trim()
+                .parse::<u32>()
+                .unwrap_or(fallback)
+                .clamp(lo, hi)
+        };
+        let mut p = draft.params;
+        p.res_w = parse(&draft.res_w, p.res_w, 320, 3840);
+        p.res_h = parse(&draft.res_h, p.res_h, 320, 3840);
+        p.dpi = parse(&draft.dpi, p.dpi, 120, 640);
+        p.fps = parse(&draft.fps, p.fps, 15, 240);
+        p.bitrate_mbps = parse(&draft.bitrate, p.bitrate_mbps, 1, 100);
+        p.audio_bitrate_kbps = parse(&draft.audio_bitrate, p.audio_bitrate_kbps, 32, 512);
+        if !draft.title.trim().is_empty() {
+            p.title = draft.title.trim().to_string();
+        }
+        self.cfg.params = p;
+        self.cfg.encoder_limit = draft.encoder_limit.clamp(1, 8);
+        self.cfg.pin_force_restart = draft.pin_force_restart;
+        self.focused_field = None;
+        self.save_config();
+        self.log(
+            LogLevel::Ok,
+            format!(
+                "默认参数已保存（注册表）：{}x{}/{}dpi · {}fps · {}M · {} · 音频{} · 无边框{} · 编码器上限 {} 路。后续启动统一使用，已运行窗口参数锁定不变。",
+                self.cfg.params.res_w,
+                self.cfg.params.res_h,
+                self.cfg.params.dpi,
+                self.cfg.params.fps,
+                self.cfg.params.bitrate_mbps,
+                self.cfg.params.codec,
+                if self.cfg.params.audio { "开" } else { "关" },
+                if self.cfg.params.borderless { "开" } else { "关" },
+                self.cfg.encoder_limit,
+            ),
+        );
+        self.status = "默认参数已保存".into();
+    }
+
+    /// Left-column device facts refresh (background).
+    fn refresh_device_info(&mut self) {
+        if self.fetching_device_info {
+            return;
+        }
+        let Some(serial) = self.designated_serial() else {
+            return;
+        };
+        if !self.connected() {
+            return;
+        }
+        self.fetching_device_info = true;
+        let adb = Adb::new(self.runtime.adb.clone());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let info = adb.device_info(&serial);
+            let _ = tx.send(UiEvent::DeviceInfo(info, serial));
+        });
     }
 
     // ---------- per-app status + actions (放大条目) ----------
@@ -1105,43 +1313,11 @@ impl AppView {
     }
 
     fn stop_all(&mut self) {
-        self.snapshot = Some(self.cfg.cards.clone());
         let n = self.running_count();
         self.procs.kill_all();
         self.log(LogLevel::Warn, format!("已停止全部窗口（{n} 个进程）"));
         self.status = "全部窗口已停止".into();
         self.save_config();
-    }
-
-    fn restore_session(&mut self) {
-        // Restore device selection, params and the window-card list with
-        // their positions. Per spec this does NOT auto-start mirroring;
-        // the user presses 启动 on each card (or 新建) when ready.
-        if let Some(snapshot) = self.snapshot.take() {
-            self.cfg.cards = snapshot;
-            self.log(
-                LogLevel::Ok,
-                format!(
-                    "已恢复上次会话：{} 个窗口卡片（未自动投屏，从 App 条目启动）",
-                    self.cfg.cards.len()
-                ),
-            );
-        } else if self.cfg.cards.is_empty() {
-            self.log(
-                LogLevel::Warn,
-                "没有可恢复的上次会话记录（注册表配置中无窗口卡片）。".into(),
-            );
-        } else {
-            self.log(
-                LogLevel::Ok,
-                format!(
-                    "已按已保存配置恢复上次会话：{} 个窗口卡片、指定设备与参数（未自动投屏）",
-                    self.cfg.cards.len()
-                ),
-            );
-        }
-        self.status = "已恢复上次会话".into();
-        self.mark_dirty();
     }
 
     // ---------- volume ----------
@@ -1219,7 +1395,8 @@ impl AppView {
                 .into_iter()
                 .map(|t| (t.package, t.display_id))
                 .collect();
-            let _ = tx.send(UiEvent::RunningApps(running, tasks, serial));
+            let memory = adb.process_memory_kb(&serial);
+            let _ = tx.send(UiEvent::RunningApps(running, tasks, memory, serial));
         });
     }
 
@@ -1283,10 +1460,16 @@ impl AppView {
                 }
             }
         }
-        // Virtual-display pin guard (~every 1s, background thread;
-        // in-flight flag prevents overlapping dumpsys runs).
-        if self.tick_count % 2 == 0 {
-            self.spawn_pin_guard();
+        // Virtual-display pin guard (~every 0.5s tick, background
+        // thread; in-flight flag prevents overlapping dumpsys runs,
+        // so the effective interval is max(0.5s, dumpsys time)).
+        self.spawn_pin_guard();
+        // Left-column device facts (~every 15s, or when the
+        // designated device changed).
+        if self.tick_count % 30 == 0
+            || self.device_info_for != self.designated_serial()
+        {
+            self.refresh_device_info();
         }
         // Running-app dots refresh (~every 3s, background thread).
         if self.tick_count % 6 == 0 {
@@ -1391,7 +1574,10 @@ impl AppView {
                     self.log(LogLevel::Err, e);
                 }
             },
-            UiEvent::Apps(result, serial) => {
+            UiEvent::Apps(result, serial, recent) => {
+                if !recent.is_empty() {
+                    self.recent_order = recent;
+                }
                 self.fetching_apps = false;
                 match result {
                     Ok((apps, lines)) => {
@@ -1432,8 +1618,11 @@ impl AppView {
                             let adb = Adb::new(self.runtime.adb.clone());
                             let tx = self.tx.clone();
                             std::thread::spawn(move || {
-                                let done = apps::ensure_icons(&adb, &serial, &missing);
-                                let _ = tx.send(UiEvent::Icons(done));
+                                // Dex first (system-rendered),
+                                // APK extraction fallback.
+                                let (done, log) =
+                                    apps::ensure_icons_all(&adb, &serial, &missing);
+                                let _ = tx.send(UiEvent::Icons(done, log));
                             });
                         }
                     }
@@ -1445,7 +1634,10 @@ impl AppView {
                     }
                 }
             }
-            UiEvent::Icons(done) => {
+            UiEvent::Icons(done, log) => {
+                for line in log {
+                    self.log(LogLevel::Info, line);
+                }
                 if !done.is_empty() {
                     self.log(
                         LogLevel::Ok,
@@ -1461,7 +1653,7 @@ impl AppView {
                     }
                 }
             }
-            UiEvent::RunningApps(running, tasks, serial) => {
+            UiEvent::RunningApps(running, tasks, memory, serial) => {
                 self.fetching_running = false;
                 if self.designated_serial().as_deref() == Some(serial.as_str()) {
                     self.running_packages = running;
@@ -1473,6 +1665,14 @@ impl AppView {
                         }
                     }
                     self.app_displays = displays;
+                    self.app_memory_kb = memory;
+                }
+            }
+            UiEvent::DeviceInfo(info, serial) => {
+                self.fetching_device_info = false;
+                if self.designated_serial().as_deref() == Some(serial.as_str()) {
+                    self.device_info = Some(info);
+                    self.device_info_for = Some(serial);
                 }
             }
             UiEvent::AppShell(result) => {
@@ -1519,6 +1719,34 @@ impl AppView {
         let buf: &mut String = match field {
             Field::Wifi => &mut self.cfg.wifi_addr,
             Field::Search => &mut self.search,
+            Field::ParamResW => match &mut self.params_draft {
+                Some(d) => &mut d.res_w,
+                None => return,
+            },
+            Field::ParamResH => match &mut self.params_draft {
+                Some(d) => &mut d.res_h,
+                None => return,
+            },
+            Field::ParamDpi => match &mut self.params_draft {
+                Some(d) => &mut d.dpi,
+                None => return,
+            },
+            Field::ParamFps => match &mut self.params_draft {
+                Some(d) => &mut d.fps,
+                None => return,
+            },
+            Field::ParamBitrate => match &mut self.params_draft {
+                Some(d) => &mut d.bitrate,
+                None => return,
+            },
+            Field::ParamAudioBitrate => match &mut self.params_draft {
+                Some(d) => &mut d.audio_bitrate,
+                None => return,
+            },
+            Field::ParamTitle => match &mut self.params_draft {
+                Some(d) => &mut d.title,
+                None => return,
+            },
         };
         match key {
             "backspace" => {
@@ -1901,17 +2129,17 @@ impl AppView {
                     )
                     .child(div().flex_1())
                     .child(
-                        base_btn("⟲ 恢复会话", BtnVariant::Default).on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                        base_btn("▶ 启动主屏幕", BtnVariant::Primary).on_mouse_down(gpui::MouseButton::Left, cx.listener(
                             |this, _: &gpui::MouseDownEvent, _, cx| {
-                                this.restore_session();
+                                this.launch_main_screen();
                                 cx.notify();
                             },
                         )),
                     )
                     .child(
-                        base_btn("📋 复制日志", BtnVariant::Default).on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                        base_btn("⚙ 修改默认参数", BtnVariant::Default).on_mouse_down(gpui::MouseButton::Left, cx.listener(
                             |this, _: &gpui::MouseDownEvent, _, cx| {
-                                this.copy_log_to_clipboard(cx);
+                                this.open_params_popup();
                                 cx.notify();
                             },
                         )),
@@ -1978,74 +2206,134 @@ impl AppView {
         } else {
             col = col.child(self.render_usb_tab(cx));
         }
-        // Designated device box
-        let serial_label = self
-            .designated_serial()
-            .unwrap_or_else(|| "—".into());
-        col = col.child(
-            div()
-                .mx_3()
-                .mb_3()
-                .rounded_md()
-                .border_1()
-                .border_color(rgb(ACCENT))
-                .bg(rgb(ACCENT_DIM))
-                .px_2()
-                .py_2()
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(0xbcd8ff))
-                        .child("当前指定设备"),
-                )
-                .child(
-                    div()
-                        .mt_1()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .truncate()
-                        .child(self.designated_name()),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(MUTED))
-                        .truncate()
-                        .child(format!(
-                            "{} · {}",
-                            serial_label,
-                            if self.wifi_connected { "WiFi / TCP" } else { "USB" }
-                        )),
-                )
-                .child(
-                    base_btn(
-                        if self.fetching_apps {
-                            "获取中…"
-                        } else {
-                            "获取该设备用户 App"
-                        },
-                        BtnVariant::Primary,
-                    )
-                    .w_full()
-                    .mt_2()
-                    .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                        this.fetch_apps();
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    div()
-                        .mt_1()
-                        .text_size(px(10.))
-                        .text_color(rgb(FAINT))
-                        .truncate()
-                        .child(format!(
-                            "$ adb -s {serial_label} shell pm list packages -3"
-                        )),
-                ),
-        );
+        // Device facts box (总内存 / 存储 / 剪切板). The old
+        // 「当前指定设备」 box was removed; the designated device is
+        // the highlighted card above, fetching apps lives in the
+        // center header.
+        col = col.child(self.render_device_info(cx));
         col
+    }
+
+    fn render_device_info(&mut self, cx: &mut Context<Self>) -> Div {
+        let info = self.device_info.clone().unwrap_or_default();
+        let row = |label: &str, value: String| {
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(rgb(MUTED))
+                        .child(label.to_string()),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(value),
+                )
+        };
+        let mem = match (info.mem_total_kb, info.mem_avail_kb) {
+            (Some(total), Some(avail)) => {
+                format!("{} · 可用 {}", fmt_kb(total), fmt_kb(avail))
+            }
+            (Some(total), None) => fmt_kb(total),
+            _ => "读取中…".into(),
+        };
+        let storage = match (info.storage_total_kb, info.storage_avail_kb) {
+            (Some(total), Some(avail)) => {
+                format!("{} · 可用 {}", fmt_kb(total), fmt_kb(avail))
+            }
+            (Some(total), None) => fmt_kb(total),
+            _ => "读取中…".into(),
+        };
+        let clipboard_text = info.clipboard.clone();
+        let mut box_ = div()
+            .mx_3()
+            .mb_3()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(BORDER_SOFT))
+            .bg(rgb(PANEL3))
+            .px_2()
+            .py_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(rgb(MUTED))
+                            .child("设备信息"),
+                    )
+                    .child(
+                        base_btn("刷新", BtnVariant::Ghost).on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                                this.device_info_for = None;
+                                this.refresh_device_info();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(row("总内存", mem))
+            .child(row("存储", storage))
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(MUTED))
+                    .child("剪切板内容"),
+            );
+        box_ = match clipboard_text {
+            Some(text) => {
+                let shown: String = text.chars().take(200).collect();
+                box_.child(
+                    div()
+                        .rounded_md()
+                        .bg(rgb(INSET))
+                        .px_2()
+                        .py_1()
+                        .text_size(px(11.5))
+                        .truncate()
+                        .cursor_pointer()
+                        .hover(|st| st.bg(rgb(PANEL2)))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    text.clone(),
+                                ));
+                                this.status = "手机剪切板内容已复制到电脑剪贴板".into();
+                                cx.notify();
+                            }),
+                        )
+                        .child(shown),
+                )
+            }
+            None => box_.child(
+                div()
+                    .text_size(px(11.))
+                    .text_color(rgb(FAINT))
+                    .child(if info.clipboard_note.is_empty() {
+                        "读取中…".to_string()
+                    } else {
+                        info.clipboard_note.clone()
+                    }),
+            ),
+        };
+        box_
     }
 
     fn tab_button(&self, cx: &mut Context<Self>, label: &str, active: bool, wifi: bool) -> Div {
@@ -2421,7 +2709,7 @@ impl AppView {
                 div()
                     .text_size(px(11.5))
                     .text_color(rgb(FAINT))
-                    .child("单击选中 · 双击新虚拟屏启动"),
+                    .child("运行中优先 · 最近使用排序 · 单击选中 · 双击新虚拟屏启动"),
             );
         // grid: enlarged entries, no internal scroll / height cap,
         // the center column scrolls as a whole.
@@ -2436,11 +2724,29 @@ impl AppView {
             })
             .cloned()
             .collect();
-        // Running apps first (status priority), then the rest;
-        // stable within each group so entries don't jump around.
+        // Order: running first, then recent use (this tool's own
+        // launch record first, then device usagestats/recents),
+        // then name. Stable within equal ranks.
         let mut filtered = filtered;
-        filtered.sort_by_key(|a| !self.app_is_running(&a.package));
-        // Equal spacing: uniform gap on both axes.
+        let rank = |package: &str| -> usize {
+            if let Some(i) = self.cfg.recent_apps.iter().position(|p| p == package) {
+                i
+            } else if let Some(i) = self.recent_order.iter().position(|p| p == package) {
+                1000 + i
+            } else {
+                usize::MAX
+            }
+        };
+        filtered.sort_by(|a, b| {
+            (!self.app_is_running(&a.package))
+                .cmp(&!self.app_is_running(&b.package))
+                .then(rank(&a.package).cmp(&rank(&b.package)))
+                .then(a.name.cmp(&b.name))
+        });
+        // Equal spacing on all four sides: uniform 12px gap between
+        // entries and the same 12px inset around the grid (the
+        // section container below uses px_3/pb_3, controls sit 12px
+        // above the grid).
         let mut grid = div().flex().flex_wrap().gap_3().mt_3();
         if filtered.is_empty() {
             grid = grid.child(
@@ -2455,7 +2761,7 @@ impl AppView {
         for app in filtered {
             grid = grid.child(self.render_app_cell(cx, &app));
         }
-        section.child(div().px_4().pb_4().child(controls).child(grid))
+        section.child(div().px_3().pb_3().child(controls).child(grid))
     }
 
     /// One enlarged app entry: big icon, name/package, status badge.
@@ -2469,7 +2775,7 @@ impl AppView {
             self.app_status(&app.package);
         let package = app.package.clone();
         div()
-            .w(px(344.))
+            .w(px(328.))
             .flex()
             .flex_col()
             .gap_2()
@@ -2489,8 +2795,7 @@ impl AppView {
             } else {
                 PANEL3
             }))
-            .px_3()
-            .py_3()
+            .p_3()
             .cursor_pointer()
             .hover(|s| s.bg(rgb(PANEL2)).border_color(rgb(0x3d4654)))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
@@ -2564,6 +2869,8 @@ impl AppView {
                                 div()
                                     .mt_1()
                                     .flex()
+                                    .items_center()
+                                    .gap_1()
                                     .child(
                                         div()
                                             .flex()
@@ -2578,6 +2885,18 @@ impl AppView {
                                             .text_color(rgb(status_text))
                                             .child(dot(status_dot, 7.))
                                             .child(status_label),
+                                    )
+                                    .when_some(
+                                        running
+                                            .then(|| self.app_memory_kb.get(&app.package).copied())
+                                            .flatten(),
+                                        |d, mem_kb| {
+                                            d.child(badge(
+                                                format!("内存 {}", fmt_kb(mem_kb)),
+                                                0x23272f,
+                                                MUTED,
+                                            ))
+                                        },
                                     ),
                             ),
                     ),
@@ -2841,11 +3160,308 @@ impl AppView {
             .child(list)
     }
 
+
+    // ---------- 修改默认参数 popup ----------
+    /// Modal overlay editing the global default params. Save writes
+    /// the registry config; every subsequent launch (virtual
+    /// display / main mirror) uses them, running windows keep
+    /// their locked params.
+    fn render_params_popup(&mut self, cx: &mut Context<Self>) -> Div {
+        let Some(draft) = &self.params_draft else {
+            return div();
+        };
+        let (res_w, res_h, dpi, fps, bitrate, audio_bitrate, title) = (
+            draft.res_w.clone(),
+            draft.res_h.clone(),
+            draft.dpi.clone(),
+            draft.fps.clone(),
+            draft.bitrate.clone(),
+            draft.audio_bitrate.clone(),
+            draft.title.clone(),
+        );
+        let p = draft.params.clone();
+        let encoder_limit = draft.encoder_limit;
+        let pin_force_restart = draft.pin_force_restart;
+
+        let num_field = |this: &mut Self,
+                         cx: &mut Context<Self>,
+                         label: &str,
+                         field: Field,
+                         value: &str,
+                         hint: &str|
+         -> Div {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(96.))
+                        .flex_shrink_0()
+                        .text_size(px(12.5))
+                        .text_color(rgb(MUTED))
+                        .child(label.to_string()),
+                )
+                .child(div().w(px(110.)).child(
+                    this.text_input(cx, field, value, hint, true),
+                ))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(FAINT))
+                        .child(hint.to_string()),
+                )
+        };
+        let toggle = |cx: &mut Context<Self>,
+                      label: &str,
+                      on: bool,
+                      apply: fn(&mut ParamsDraft)|
+         -> Div {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .cursor_pointer()
+                .on_mouse_down(
+                    gpui::MouseButton::Left,
+                    cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
+                        if let Some(d) = &mut this.params_draft {
+                            apply(d);
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(
+                    div()
+                        .w(px(36.))
+                        .h(px(20.))
+                        .flex_shrink_0()
+                        .rounded_full()
+                        .bg(rgb(if on { PRIMARY } else { 0x343b46 }))
+                        .child(
+                            div()
+                                .w(px(16.))
+                                .h(px(16.))
+                                .mt(px(2.))
+                                .ml(px(if on { 18. } else { 2. }))
+                                .rounded_full()
+                                .bg(rgb(0xffffff)),
+                        ),
+                )
+                .child(div().text_size(px(12.5)).child(label.to_string()))
+        };
+        let cycle = |cx: &mut Context<Self>,
+                     label: &str,
+                     value: String,
+                     apply: fn(&mut ParamsDraft)|
+         -> Div {
+            div()
+                .flex()
+                .items_center()
+                .gap_2()
+                .child(
+                    div()
+                        .w(px(96.))
+                        .flex_shrink_0()
+                        .text_size(px(12.5))
+                        .text_color(rgb(MUTED))
+                        .child(label.to_string()),
+                )
+                .child(
+                    base_btn(format!("{value} ⇄"), BtnVariant::Default).on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
+                            if let Some(d) = &mut this.params_draft {
+                                apply(d);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                )
+        };
+
+        let panel = div()
+            .w(px(520.))
+            .max_h(px(720.))
+            .id("params-popup-scroll")
+            .overflow_y_scroll()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("修改默认参数"),
+                    )
+                    .child(badge("全局使用 · 保存到注册表".into(), ACCENT_DIM, 0xbcd8ff)),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(rgb(FAINT))
+                    .child("后续启动虚拟屏/主屏幕统一使用；已运行窗口参数锁定不变。"),
+            )
+            .child(num_field(self, cx, "分辨率宽", Field::ParamResW, &res_w, "320-3840"))
+            .child(num_field(self, cx, "分辨率高", Field::ParamResH, &res_h, "320-3840"))
+            .child(num_field(self, cx, "DPI", Field::ParamDpi, &dpi, "120-640"))
+            .child(num_field(self, cx, "帧率 fps", Field::ParamFps, &fps, "15-240"))
+            .child(num_field(self, cx, "码率 Mbps", Field::ParamBitrate, &bitrate, "1-100"))
+            .child(cycle(cx, "视频编码", p.codec.clone(), |d| {
+                d.params.codec = match d.params.codec.as_str() {
+                    "h264" => "h265".into(),
+                    "h265" => "av1".into(),
+                    _ => "h264".into(),
+                };
+            }))
+            .child(toggle(cx, "音频转发", p.audio, |d| d.params.audio = !d.params.audio))
+            .child(cycle(cx, "音频编码", p.audio_codec.clone(), |d| {
+                d.params.audio_codec = match d.params.audio_codec.as_str() {
+                    "opus" => "aac".into(),
+                    "aac" => "flac".into(),
+                    "flac" => "raw".into(),
+                    _ => "opus".into(),
+                };
+            }))
+            .child(num_field(
+                self,
+                cx,
+                "音频码率 Kbps",
+                Field::ParamAudioBitrate,
+                &audio_bitrate,
+                "32-512",
+            ))
+            .child(num_field(self, cx, "窗口标题", Field::ParamTitle, &title, "虚拟屏"))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_3()
+                    .pt_1()
+                    .child(toggle(cx, "无边框", p.borderless, |d| {
+                        d.params.borderless = !d.params.borderless
+                    }))
+                    .child(toggle(cx, "保持常亮", p.stay_awake, |d| {
+                        d.params.stay_awake = !d.params.stay_awake
+                    }))
+                    .child(toggle(cx, "启动熄屏", p.turn_screen_off, |d| {
+                        d.params.turn_screen_off = !d.params.turn_screen_off
+                    }))
+                    .child(toggle(cx, "窗口置顶", p.always_on_top, |d| {
+                        d.params.always_on_top = !d.params.always_on_top
+                    }))
+                    .child(toggle(cx, "全屏", p.fullscreen, |d| {
+                        d.params.fullscreen = !d.params.fullscreen
+                    }))
+                    .child(toggle(cx, "禁止控制", p.no_control, |d| {
+                        d.params.no_control = !d.params.no_control
+                    }))
+                    .child(toggle(cx, "记住位置", p.remember_pos, |d| {
+                        d.params.remember_pos = !d.params.remember_pos
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        div()
+                            .w(px(96.))
+                            .flex_shrink_0()
+                            .text_size(px(12.5))
+                            .text_color(rgb(MUTED))
+                            .child("编码器上限"),
+                    )
+                    .child(base_btn("−", BtnVariant::Default).on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                            if let Some(d) = &mut this.params_draft {
+                                d.encoder_limit = d.encoder_limit.saturating_sub(1).max(1);
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .w(px(64.))
+                            .text_center()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("{encoder_limit} 路")),
+                    )
+                    .child(base_btn("+", BtnVariant::Default).on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                            if let Some(d) = &mut this.params_draft {
+                                d.encoder_limit = (d.encoder_limit + 1).min(8);
+                            }
+                            cx.notify();
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(FAINT))
+                            .child("默认 2 路保底两视频"),
+                    ),
+            )
+            .child(toggle(
+                cx,
+                "跳转拉回最后手段：强制重启 App（默认关，开启会重置 App 状态）",
+                pin_force_restart,
+                |d| d.pin_force_restart = !d.pin_force_restart,
+            ))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .pt_2()
+                    .child(base_btn("取消", BtnVariant::Default).on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                            this.params_draft = None;
+                            this.focused_field = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(base_btn("保存参数", BtnVariant::Primary).on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                            this.save_params_popup();
+                            cx.notify();
+                        }),
+                    )),
+            );
+        div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(gpui::rgba(0x00000099))
+            .child(panel)
+    }
+
     // ---------- footer: log drawer + status ----------
     // Only the log remains: clicking it expands the drawer upward
     // to 1/3 of the window height, clicking again folds it away.
     // (投屏窗口 / 会话 tabs were removed; their stats live in the
-    // status bar and 恢复会话 moved to the header.)
+    // status bar. Header has 启动主屏幕 / 修改默认参数.)
     fn render_footer(&mut self, cx: &mut Context<Self>) -> Div {
         let drawer_h = (self.cfg.main_h / 3.0).clamp(220.0, 560.0);
         let mut footer = div()
@@ -3042,6 +3658,7 @@ impl Render for AppView {
             self.dirty_config = true;
         }
         div()
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -3073,6 +3690,9 @@ impl Render for AppView {
                     .child(self.render_right_tasks(cx))
             )
             .child(self.render_footer(cx))
+            .when(self.params_draft.is_some(), |d| {
+                d.child(self.render_params_popup(cx))
+            })
     }
 }
 
