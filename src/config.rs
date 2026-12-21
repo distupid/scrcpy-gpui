@@ -100,6 +100,11 @@ pub struct WindowCard {
     /// `encoder_limit`). Persisted so a queued card stays visibly queued;
     /// it is only auto-started when a slot frees during this session.
     pub encoder_queued: bool,
+    /// Software encoder name when this session runs beyond the
+    /// hardware-encoder limit (3rd+ stream): started immediately
+    /// on a (sw) encoder instead of queueing. None = hardware.
+    #[serde(default)]
+    pub software_encoder: Option<String>,
 }
 
 impl Default for WindowCard {
@@ -122,6 +127,7 @@ impl Default for WindowCard {
             h: 960,
             maximized: false,
             encoder_queued: false,
+            software_encoder: None,
         }
     }
 }

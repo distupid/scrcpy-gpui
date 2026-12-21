@@ -2,7 +2,7 @@
 
 Rust + GPUI + scrcpy/adb 的 Windows 10/11 x64 单文件 exe：多设备管理、
 已安装 App 获取与启动、多个 `new-display` 虚拟屏、无边框弹出、
-窗口位置记忆、WASAPI 全局音量锁定。无黑框（`windows_subsystem = "windows"`），
+窗口位置记忆、手机端媒体音量控制、设备端 helper 虚拟屏锁定。无黑框（`windows_subsystem = "windows"`），
 scrcpy/adb/DLL 内嵌 exe。**文件约束（第十二轮放宽）**：配置存
 exe 同目录 `config.json`（不可写时回退
 `%APPDATA%\ScrcpyGpuiManager\config.json` 并日志明示；首次启动
@@ -12,8 +12,9 @@ scrcpy/adb/DLL 运行时（Windows 无法从内存加载 exe/DLL，scrcpy
 也要从磁盘读 `scrcpy-server` 推送），运行时临时解压到
 `%TEMP%\ScrcpyGpuiManager-<pid>\`，退出时自动删除，崩溃残留
 下次启动清理。
-手机侧例外（用户已放行）：图标助手 dex 临时推到手机
-`/data/local/tmp/scrcpy-gpui-icons.dex`，用完立即删除。
+手机侧例外（用户已放行）：统一 helper dex 推到手机
+`/data/local/tmp/scrcpy-gpui-helper.dex`（图标/虚拟屏锁定/主屏
+守护共用一个文件，锁定与守护常驻，stdin 流关闭即退出）。
 
 > UI 规格说明：任务描述的 `ui-prototype.html` 不在上传包中，包内是
 > React 版原型 `App.tsx`（1259 行）+ `index.css`（100 行），已原样存档在
@@ -60,15 +61,15 @@ GPUI 无原生 range/text input：滑杆用 20 段定位 + 按住拖动跨段更
   启动日志明确报错并回退到 exe 同目录/PATH 的 scrcpy/adb，不伪造二进制。
 - **App 图标**：包名 `pm list packages -3`；应用名
   `scrcpy --list-apps`（≥3.0，真实本地化名称）。图标主路线是
-  内嵌图标助手 dex（`tools/icon-helper/`，源码+可复现构建脚本，
-  预编译 dex 5944 字节以 base64 文本提交、内嵌 exe，CI 无需 Android SDK）：经
+  内嵌统一 helper dex（`tools/helper/`，自写 Java 源码+可复现构建脚本，
+  预编译 dex 以 base64 文本提交、内嵌 exe，CI 无需 Android SDK）：经
   `adb exec-out` 原始通道 stdin 流式推到手机
-  `/data/local/tmp/scrcpy-gpui-icons.dex`（PC 不建文件；旧版走
+  `/data/local/tmp/scrcpy-gpui-helper.dex`（PC 不建文件；旧版走
   `adb shell cat` 二进制 stdin 会被 shell 通道损坏/截断导致 dex
   加载失败且无日志，现已改 exec-out 并校验手机端文件大小），
   `app_process` 调 PackageManager 导出全部非系统 App 的系统渲染
   图标（自适应/主题图标原样，192×192 PNG 经 stdout 二进制协议
-  回传内存），用完删除手机临时 dex。推送结果/退出码/stdout
+  回传内存），dex 留在手机供锁定/守护共用。推送结果/退出码/stdout
   字节数/图标数/stderr 尾行都写日志，失败原因可见。dex/APK 双路径
   保留、确保图标出来：dex 漏掉的走强回退：`pm path` →
   `adb exec-out cat` 把 APK（base+split）流式读入内存解 zip 提取，
@@ -80,14 +81,12 @@ GPUI 无原生 range/text input：滑杆用 20 段定位 + 按住拖动跨段更
   Windows 标题栏，`params.borderless` 在顶栏「修改默认参数」弹窗可改）。无标题栏
   操作：移动 Alt+左键拖动（scrcpy 原生）、缩放拖边缘、全屏 Alt+f、
   关闭 Alt+Shift+q、右侧任务列表双击终止。
-- **音量锁定**：WASAPI 按 PID 匹配音频会话
-  （`IAudioSessionManager2` → `IAudioSessionControl2::GetProcessId` →
-  `ISimpleAudioVolume::SetMasterVolume`，与系统音量合成器同一机制）。
-  锁定开：全部已运行/新启动/重启窗口强制同步全局音量，tick 周期
-  重试（会话在出声后才出现）；滑杆小圆点可按住拖动，拖动实时
-  更新并异步应用。枚举全部活动渲染端点（不只默认 console 端点），
-  单个失效会话跳过不中断整批（旧版一个过期会话的 GetProcessId
-  失败会让整批锁定静默失效）；应用结果/未找到会话的诊断写日志。
+- **音量**：手机端媒体音量（`adb shell media volume --stream 3
+  --set <index>`，最大值先 `--get` 查询并缓存，查不到回退 15）。
+  scrcpy 转发的就是媒体流，设备级一处设置、该设备全部投屏窗口
+  同步生效，取代旧 WASAPI 按 PID 会话枚举（会话晚出现/端点
+  差异/过期会话中断整批的问题一并消失）。滑杆拖动经工作线程
+  60ms 合并后异步下发，不卡 UI；结果写日志。
 - **单实例**：Named Mutex `Local\ScrcpyGpuiManager.SingleInstance`，
   重复启动按标题找已有窗口恢复并置前，然后退出。
 - **配置**：存 exe 同目录 `config.json`（原子写：临时文件+
@@ -119,11 +118,12 @@ src/app/view_model.rs       纯数据视图模型（任务条目/参数行，含
 src/config.rs               配置类型与 config.json 存取/注册表迁移
 src/device.rs               adb 设备/WiFi/无线调试、中文错误解释
 src/apps.rs                 用户 App 列表、名称、dex 图标+APK 回退、最近使用排序
-tools/icon-helper/          图标助手 dex 源码/预编译 dex/可复现构建脚本
+tools/helper/               统一 helper dex 源码（图标/锁定/主屏守护）/预编译 dex/构建脚本
+src/helper.rs               helper dex 内嵌、推送、常驻进程管理、display id 解析
 src/scrcpy.rs               运行时解压、参数拼装、子进程管理、版本判断
-src/window_state.rs         Win32 EnumWindows/GetWindowRect/置顶/置前
-src/volume.rs               WASAPI 按 PID 会话音量（批量枚举，工作线程合并）
-src/display_pin.rs          虚拟屏固定守护（禁止 App 跳回主屏）+ 运行中 App 检测
+src/window_state.rs         Win32 窗口跟踪/置前/SetWinEventHook 移动事件（无全局鼠标钩子）
+src/volume.rs               手机端媒体音量（media volume --stream 3）
+src/display_pin.rs          PC 端 dumpsys 守护兜底（helper 不可用时）+ 运行中 App 检测
 src/single_instance.rs      Named Mutex 单实例
 docs/LAYOUT.md              布局还原对照表（配色/尺寸/交互）
 docs/ui-prototype/App.tsx   原型存档（规格，不进 exe）
@@ -209,9 +209,11 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
 
 - **保底策略（默认）**：每台设备编码器并发上限 `encoder_limit = 2`，
   即两路虚拟屏各放一个视频 App 为保底配置，两路以内保证各自正常播放。
-- **第 3 路起排队**：超过上限的新窗口不直接启动、也不抢占已运行窗口，
-  而是进入排队状态（卡片显示「排队等待 x/2」，日志有中文提示）；
-  任一窗口停止/退出释放空位后，排队窗口按先来后到自动启动。
+- **第 3 路起切软件编码**：超过硬件上限的新窗口用
+  `--list-encoders` 找到的 (sw) 软件编码器（优先 c2.*）以
+  `--video-encoder=<name>` 直接启动，不排队、不抢占已运行
+  窗口，画质参数不变；设备无对应软件编码器时才退回排队，
+  空位释放后按先来后到自动启动。
 - **运行实例参数锁定**：已运行窗口的 codec / 码率 / 帧率 / 分辨率锁定不变；
   新窗口启动、指定已有虚拟屏启动 App，都不会重启或改参已运行实例
   （指定已有屏若目标正在运行会明确拒绝并提示改用新建虚拟屏）。
@@ -246,37 +248,17 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
   两条路线都拿不到的显示首字母占位。**dex 风险**：往手机
   `/data/local/tmp` 推自定义 dex 再用 `app_process` 执行，
   部分设备的安全软件/企业 MDM 策略可能把这种行为当可疑动作
-  拦截或报毒（即使用完即删）。因此 APK 提取兜底路径保证
+  拦截或报毒（锁定/守护常驻期间 dex 留在手机）。因此 APK 提取兜底路径保证
   可用、不依赖 dex 成功；dex 被拦截时日志会写明推送/执行
   失败原因并自动走兜底，只是图标获取变慢。
-- **音量**：WASAPI 会话在 scrcpy 实际出声后才出现，锁定同步靠
-  tick 重试，刚启动的几秒内可能短暂不同步；`--no-audio` 的窗口
-  无会话可调。日志会写「音量已应用到 N 个音频会话」或未找到
-  会话时当前有会话的 PID 列表，便于定位。
-- **鼠标 hover/滚动隔离**：隔离不是屏蔽控制，是屏蔽
-  hover/滚动穿透。**点击控制正常保留**：点任何 scrcpy 窗口
-  （主屏/虚拟屏）点击都正常下发为触摸，Windows 激活使该
-  窗口成为当前页面；拖动（按住按钮移动）同样不拦截。
-  **hover 移动与滚轮只作用于当前前台页面**：非前台 scrcpy
-  窗口上的 hover/滚轮不下发为触摸/滚动（不抢焦点，想滚动
-  某块屏先点击它成为当前页面）。实现为 WH_MOUSE_LL 低级
-  鼠标钩子且只过滤 hover-move+wheel、按钮不碰、无 scrcpy
-  运行时原子快速路径。评估过 WM_MOUSEACTIVATE/WM_NCHITTEST：
-  这类消息发给 scrcpy 自己的窗口过程（另一进程），拦截需
-  跨进程子类化（DLL 注入）或改 scrcpy，且 MA_*ACTIVATEANDEAT
-  会吃掉点击、与保留控制的语义相反，WM_NCHITTEST 也无法
-  选择性丢 hover/滚轮保留点击，故不采用（详见
-  `src/window_state.rs` 注释）。局限：焦点级隔离，不是
-  scrcpy 内部按 display 路由输入。**钩子被系统摘除的风险**：
-  Windows 对低级钩子回调有执行超时（LowLevelHooksTimeout，
-  默认约 300ms），回调超时系统会静默移除钩子且无通知、无
-  查询 API——往往发生在机器最忙、隔离最该起作用的时候。
-  对策：回调只做原子操作+至多两次 Win32 查询、锁用
-  try_read 非阻塞（争用时放行事件而不是阻塞回调）、钩子
-  线程不碰 adb/dumpsys/UI；钩子每 60 秒主动重装一次，被
-  静默摘除后最迟一个周期恢复，重装/失败都写日志。残余
-  风险：摘除到下次重装之间（最长约 60 秒）hover/滚动隔离
-  不生效，点击控制不受影响。
+- **音量**：手机媒体音量为设备级，该设备全部投屏窗口同步；
+  无单窗口独立音量。`media volume` 命令在个别 ROM 上可能
+  不可用，失败写日志。
+- **鼠标**：已去掉 WH_MOUSE_LL 全局低级钩子（系统超时静默
+  摘除风险+全系统鼠标税）。点击/拖动控制不受任何拦截；
+  代价是非前台 scrcpy 窗口上的 hover/滚轮不再过滤，可能
+  串到背景屏——想滚动某块屏先点击它。窗口移动/尺寸变化
+  改用 SetWinEventHook 观察（位置采样更及时），不拦截输入。
 - **窗口跟踪 / 记住最后关闭的位置**：运行中每 500ms 按 PID 采样
   scrcpy 窗口矩形（同 PID 多窗口取最大者），写入独立于卡片的
   last-closed 位置表（主镜像按设备、虚拟屏按设备+App，
@@ -295,8 +277,19 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
 
 App 在 new-display 里跳回主屏，常见原因是复用了主屏上已有的任务、
 App 自行以无 launch-display 方式重拉起、输入法/权限弹窗默认落到
-display 0。Android 没有给 shell「把任务锁死在某块屏」的 API，本程序
-把 shell 权限下能用的手段叠满（`src/display_pin.rs`）：
+display 0。Android 没有给 shell「把任务锁死在某块屏」的 API。第十三轮起
+主路线改为**设备端 helper**（`tools/helper/Helper.java`，自写）：
+shell 身份 app_process 常驻手机，反射隐藏 API
+`IActivityTaskManager.getAllRootTaskInfos/moveRootTaskToDisplay`
+结构化读任务、一次 Binder 调用挪回，`registerTaskStackListener`
+事件驱动唤醒（无事件时 150ms 轮询兜底）；display id 直接从
+scrcpy stdout 的 `New display: … (id=N)` 解析，无识别阶段。
+另有主屏守护（guard 模式）：主屏冒出非投屏 App 时，按
+launchedFromPackage 判断是否投屏 App 拉起的界面，是则整任务
+挪进对应虚拟屏叠在上面，否则关任务（第三方包再 force-stop；
+通话/权限/安装器等白名单永不关闭，通话类永不挪动）。
+helper 推送/启动失败时自动降级到下面的 PC 端 dumpsys 守护
+（`src/display_pin.rs`，保留为兜底）：
 
 1. **出生即固定**：虚拟屏启动 App 用 `--start-app=+<package>`
    （先 force-stop 再启动），杜绝复用主屏旧任务；加
@@ -347,8 +340,7 @@ display 0。Android 没有给 shell「把任务锁死在某块屏」的 API，�
 `ps -A` + `dumpsys activity activities` 后台约 3 秒刷新判定所在屏；
 App 区域无内部滚动、高度随内容完整展开全部 App（中间列整体滚动）；默认参数
 竖屏 1080x1920 / DPI 320、弹出窗口高度 = 屏幕高度（旧横屏默认
-1920x1080/240 的存量配置会自动迁移，自定义参数不动）；全局音量
-改走后台工作线程合并 + 单次 WASAPI 枚举，滑杆不再卡 UI；图标
+1920x1080/240 的存量配置会自动迁移，自定义参数不动）；全局音量改手机端媒体音量（见上）；图标
 Cover 裁剪居中、按钮/徽标不收缩不换行、长文本省略号截断不穿透
 容器；旧布局残留的死代码（启动方式/折叠字段、单窗口音量函数等）已删除，
 `cargo check` 零警告。

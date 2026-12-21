@@ -352,54 +352,11 @@ pub fn ensure_icons(adb: &Adb, serial: &str, apps: &[UserApp]) -> Vec<(String, A
     done
 }
 
-/// Prebuilt icon-helper dex embedded in the exe (source and
-/// reproducible build: tools/icon-helper/). Stored base64 in the
-/// repo (the GitHub snapshot push is UTF-8 only, so the binary dex
-/// itself cannot be committed through it; `build.sh` regenerates
-/// both). Decoded in memory at runtime, pushed to the phone temp
-/// dir, deleted after use.
-static ICON_HELPER_DEX_B64: &str =
-    include_str!("../tools/icon-helper/icon-helper.dex.b64");
-
-fn decode_base64(text: &str) -> Option<Vec<u8>> {
-    fn val(c: u8) -> Option<u32> {
-        match c {
-            b'A'..=b'Z' => Some((c - b'A') as u32),
-            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
-            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        }
-    }
-    let clean: Vec<u8> = text.bytes().filter(|c| !c.is_ascii_whitespace()).collect();
-    let mut out = Vec::with_capacity(clean.len() * 3 / 4);
-    for chunk in clean.chunks(4) {
-        if chunk.len() < 2 {
-            return None;
-        }
-        let mut acc: u32 = 0;
-        let mut pad = 0;
-        for &c in chunk {
-            acc <<= 6;
-            if c == b'=' {
-                pad += 1;
-            } else {
-                acc |= val(c)?;
-            }
-        }
-        acc <<= 6 * (4 - chunk.len());
-        out.push((acc >> 16) as u8);
-        if pad < 2 && chunk.len() > 2 {
-            out.push((acc >> 8) as u8);
-        }
-        if pad < 1 && chunk.len() > 3 {
-            out.push(acc as u8);
-        }
-    }
-    Some(out)
-}
-const ICON_HELPER_REMOTE: &str = "/data/local/tmp/scrcpy-gpui-icons.dex";
+/// Icons run through the unified on-device helper dex
+/// (tools/helper/, modes icons/lock/guard), embedded base64 and
+/// decoded by crate::helper. The APK-extraction path below stays
+/// as the fallback that does not depend on the dex succeeding.
+const ICON_HELPER_REMOTE: &str = crate::helper::HELPER_REMOTE;
 
 /// Parse the icon-helper stdout protocol:
 /// magic "SGPI", i32 version, i32 count, then per icon
@@ -464,8 +421,7 @@ pub fn ensure_icons_dex(
     if packages.is_empty() {
         return (Vec::new(), log);
     }
-    let Some(dex) = decode_base64(ICON_HELPER_DEX_B64)
-        .filter(|d| d.len() >= 100 && &d[..3] == b"dex")
+    let Some(dex) = crate::helper::helper_dex()
     else {
         log.push("图标 dex：内嵌 dex 缺失/无效，改用拉 APK 提取图标".into());
         return (Vec::new(), log);
@@ -484,11 +440,11 @@ pub fn ensure_icons_dex(
     // line that some ROMs truncate; exporting all is one short,
     // fixed command and we keep only the packages we asked for.
     let cmdline = format!(
-        "CLASSPATH={ICON_HELPER_REMOTE} app_process /system/bin com.scrcpygpui.IconHelper"
+        "CLASSPATH={ICON_HELPER_REMOTE} app_process /system/bin com.scrcpygpui.Helper icons"
     );
     let result = adb.exec_out_cmd(serial, &cmdline);
-    // Always remove the phone temp file, success or failure.
-    let _ = adb.shell(serial, &["rm", "-f", ICON_HELPER_REMOTE]);
+    // The dex stays on the phone: lock/guard helpers share it.
+    // It lives in /data/local/tmp and is overwritten on re-push.
     let raw = match result {
         Ok(raw) => raw,
         Err(e) => {
@@ -762,7 +718,7 @@ mod tests {
 
     #[test]
     fn embedded_dex_base64_decodes() {
-        let dex = decode_base64(ICON_HELPER_DEX_B64).expect("b64");
+        let dex = crate::helper::helper_dex().expect("dex");
         assert_eq!(&dex[..4], b"dex\n");
         assert!(dex.len() > 1000);
     }

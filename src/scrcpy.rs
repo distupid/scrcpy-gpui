@@ -178,6 +178,9 @@ pub fn build_args(card: &WindowCard, version: Option<ScrcpyVersion>) -> Vec<Stri
         args.push("--display-ime-policy=local".into());
     }
     args.push(format!("--video-codec={}", p.codec));
+    if let Some(enc) = &card.software_encoder {
+        args.push(format!("--video-encoder={enc}"));
+    }
     args.push(format!("--max-fps={}", p.fps));
     args.push(format!("--video-bit-rate={}M", p.bitrate_mbps));
     if p.audio {
@@ -400,4 +403,69 @@ pub fn launch_app_monkey(adb: &Adb, serial: &str, package: &str, display_id: Opt
 /// Kill the adb server we may have started (called on app exit).
 pub fn kill_adb_server(adb_exe: &PathBuf) {
     let _ = run_hidden(adb_exe, &["kill-server"]);
+}
+
+/// Parse `scrcpy --list-encoders` output for a software encoder
+/// of the given codec. Lines look like:
+///   --video-encoder=c2.android.avc.encoder  (sw) [h264]
+/// Preference: c2.* software encoders (newer, faster) over the
+/// legacy OMX.google.* ones.
+pub fn parse_software_encoder(text: &str, codec: &str) -> Option<String> {
+    let mut fallback: Option<String> = None;
+    for line in text.lines() {
+        let line = line.trim();
+        let Some(rest) = line.strip_prefix("--video-encoder=") else {
+            continue;
+        };
+        if !line.contains("(sw)") {
+            continue;
+        }
+        if !codec.is_empty() && !line.contains(&format!("[{codec}]")) {
+            continue;
+        }
+        let name = rest.split_whitespace().next()?.to_string();
+        if name.starts_with("c2.") {
+            return Some(name);
+        }
+        fallback.get_or_insert(name);
+    }
+    fallback
+}
+
+/// Query a device's software encoder for `codec` (cached by caller).
+pub fn find_software_encoder(
+    scrcpy_exe: &PathBuf,
+    serial: &str,
+    codec: &str,
+) -> Option<String> {
+    let out = run_hidden(
+        scrcpy_exe,
+        &["-s", serial, "--list-encoders"],
+    )
+    .ok()?;
+    parse_software_encoder(&out.combined(), codec)
+}
+
+#[cfg(test)]
+mod encoder_tests {
+    use super::*;
+
+    #[test]
+    fn picks_c2_software_encoder() {
+        let text = "\
+--video-encoder=OMX.qcom.video.encoder.avc  (hw) [h264]\n\
+--video-encoder=OMX.google.h264.encoder  (sw) [h264]\n\
+--video-encoder=c2.android.avc.encoder  (sw) [h264]\n\
+--video-encoder=c2.android.hevc.encoder  (sw) [h265]\n";
+        assert_eq!(
+            parse_software_encoder(text, "h264").as_deref(),
+            Some("c2.android.avc.encoder")
+        );
+        assert_eq!(
+            parse_software_encoder(text, "h265").as_deref(),
+            Some("c2.android.hevc.encoder")
+        );
+        assert_eq!(parse_software_encoder(text, "av1"), None);
+        assert_eq!(parse_software_encoder("", "h264"), None);
+    }
 }

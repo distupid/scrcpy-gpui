@@ -196,9 +196,6 @@ pub(super) struct UiState {
     /// Config file path already logged (log again only if the
     /// save location changes, e.g. exe dir became unwritable).
     pub(super) config_path_logged: Option<std::path::PathBuf>,
-    /// Mouse-hook install count already logged (reinstalls are
-    /// logged so silent hook removal/restore is observable).
-    pub(super) hook_installs_logged: u32,
 }
 
 #[cfg(test)]

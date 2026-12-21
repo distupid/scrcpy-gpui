@@ -6,7 +6,7 @@ use crate::apps::{self, UserApp};
 use crate::config::{self, AppConfig, CardKind, LastWindowPosition, Params, WindowCard, APP_TITLE};
 use crate::device::{explain_error_zh, fmt_kb, Adb};
 use crate::scrcpy::{self, ProcessManager, Runtime};
-use crate::{display_pin, volume, window_state};
+use crate::{display_pin, helper, volume, window_state};
 use gpui::{
     div, img, prelude::*, px, rgb, ClipboardItem, Context, Div, FocusHandle,
     FontWeight, Image, KeyDownEvent, ObjectFit, SharedString, Window,
@@ -94,7 +94,14 @@ pub struct AppView {
     scrcpy_version_label: String,
     adb_version_label: String,
     dirty_config: bool,
-    /// Volume worker: UI only enqueues (pid, volume); a background
-    /// thread coalesces and applies via one WASAPI enumeration.
-    vol_tx: Sender<(u32, u8)>,
+    /// Volume worker: UI only enqueues (serial, percent); a
+    /// background thread coalesces and sets the phone media
+    /// volume via adb (see volume.rs).
+    vol_tx: Sender<(String, u8)>,
+    /// Resident on-device helpers (lock per card, guard per
+    /// device). Primary virtual-display lock; display_pin
+    /// dumpsys guard is the fallback.
+    helpers: helper::HelperManager,
+    /// serial|codec -> software encoder name (None = none found).
+    sw_encoder_cache: HashMap<String, Option<String>>,
 }

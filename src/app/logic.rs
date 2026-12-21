@@ -48,39 +48,30 @@ impl AppView {
             .version()
             .unwrap_or_else(|| "adb 未找到".into());
         let (tx, rx) = channel();
-        // Volume worker thread: coalesce bursts (slider drags) for
-        // 60ms, keep only the latest value per PID, then apply all
-        // with a single WASAPI session enumeration off the UI thread.
-        let (vol_tx, vol_rx) = channel::<(u32, u8)>();
+        // Volume worker thread: coalesce bursts (slider drags)
+        // for 60ms, keep only the latest value per device, then
+        // set the phone media volume via adb off the UI thread.
+        let (vol_tx, vol_rx) = channel::<(String, u8)>();
         let vol_log_tx = tx.clone();
+        let vol_adb_exe = runtime.adb.clone();
         std::thread::spawn(move || {
+            let adb = Adb::new(vol_adb_exe);
             while let Ok(first) = vol_rx.recv() {
-                let mut latest: HashMap<u32, u8> = HashMap::new();
+                let mut latest: HashMap<String, u8> = HashMap::new();
                 latest.insert(first.0, first.1);
                 let deadline = std::time::Instant::now() + Duration::from_millis(60);
                 loop {
                     let remain = deadline.saturating_duration_since(std::time::Instant::now());
-                    if remain.is_zero() {
-                        break;
-                    }
+                    if remain.is_zero() { break; }
                     match vol_rx.recv_timeout(remain) {
-                        Ok((pid, vol)) => {
-                            latest.insert(pid, vol);
-                        }
+                        Ok((serial, vol)) => { latest.insert(serial, vol); }
                         Err(_) => break,
                     }
                 }
-                let targets: Vec<(u32, u8)> = latest.into_iter().collect();
-                // Report result for the UI log (deduped there):
-                // discarding it hid every lock failure.
-                match volume::set_process_volumes(&targets) {
-                    Ok(n) => {
-                        let _ = vol_log_tx.send(UiEvent::VolumeLog(format!(
-                            "音量已应用到 {n} 个音频会话"
-                        )));
-                    }
-                    Err(e) => {
-                        let _ = vol_log_tx.send(UiEvent::VolumeLog(e));
+                for (serial, vol) in latest {
+                    match volume::set_phone_volume(&adb, &serial, vol) {
+                        Ok(msg) => { let _ = vol_log_tx.send(UiEvent::VolumeLog(msg)); }
+                        Err(e) => { let _ = vol_log_tx.send(UiEvent::VolumeLog(e)); }
                     }
                 }
             }
@@ -106,7 +97,6 @@ impl AppView {
                 shell_expanded: false,
                 last_vol_msg: String::new(),
                 config_path_logged: None,
-                hook_installs_logged: 0,
             },
             tx,
             rx,
@@ -117,6 +107,8 @@ impl AppView {
             adb_version_label,
             dirty_config: false,
             vol_tx,
+            helpers: helper::HelperManager::default(),
+            sw_encoder_cache: HashMap::new(),
         };
         for line in startup_logs {
             view.log(LogLevel::Warn, line);
@@ -160,6 +152,7 @@ impl AppView {
         // Remember last-closed positions: sample every running
         // window's final rectangle BEFORE killing it, then save.
         self.capture_all_positions();
+        self.helpers.stop_all();
         self.procs.kill_all();
         scrcpy::kill_adb_server(&self.runtime.adb);
         self.save_config();
@@ -561,20 +554,49 @@ impl AppView {
         self.apply_last_position(card_id);
         let used = self.encoder_used(&card.serial, card_id);
         let limit = self.encoder_limit();
+        // Beyond the hardware limit: start immediately on a
+        // software encoder instead of queueing (the first `limit`
+        // streams keep hardware encoding — the guaranteed floor
+        // of two video apps). Queue only when the device has no
+        // software encoder for this codec.
+        let mut software_encoder: Option<String> = None;
         if !own_slot && used >= limit {
-            if let Some(slot) = self.cfg.cards.iter_mut().find(|c| c.id == card_id) {
-                slot.encoder_queued = true;
+            let key = format!("{}|{}", card.serial, card.params.codec);
+            if !self.sw_encoder_cache.contains_key(&key) {
+                let found = scrcpy::find_software_encoder(
+                    &self.runtime.scrcpy,
+                    &card.serial,
+                    &card.params.codec,
+                );
+                self.sw_encoder_cache.insert(key.clone(), found);
+            }
+            software_encoder = self.sw_encoder_cache.get(&key).cloned().flatten();
+            if software_encoder.is_none() {
+                if let Some(slot) = self.cfg.cards.iter_mut().find(|c| c.id == card_id) {
+                    slot.encoder_queued = true;
+                }
+                self.log(
+                    LogLevel::Warn,
+                    format!(
+                        "编码器已满且无软件编码器可用：设备 {} 已有 {used}/{limit} 路占用，{} 已排队，有空位自动启动，不抢占已运行窗口。",
+                        card.serial, card.title
+                    ),
+                );
+                self.ui.status = format!("{} 排队等待编码器（{used}/{limit}）", card.title);
+                self.mark_dirty();
+                return;
             }
             self.log(
-                LogLevel::Warn,
+                LogLevel::Info,
                 format!(
-                    "编码器已满：设备 {} 已有 {used}/{limit} 路占用（保底两路视频播放），{} 已排队，有空位自动启动，不抢占已运行窗口。",
-                    card.serial, card.title
+                    "编码器超限（{used}/{limit} 路硬件占用），{} 改用软件编码器 {} 直接启动，不排队、不抢占已运行窗口。",
+                    card.title,
+                    software_encoder.as_deref().unwrap_or("")
                 ),
             );
-            self.ui.status = format!("{} 排队等待编码器（{used}/{limit}）", card.title);
-            self.mark_dirty();
-            return;
+        }
+        if let Some(slot) = self.cfg.cards.iter_mut().find(|c| c.id == card_id) {
+            slot.software_encoder = software_encoder;
         }
         if let Some(slot) = self.cfg.cards.iter_mut().find(|c| c.id == card_id) {
             slot.encoder_queued = false;
@@ -638,6 +660,126 @@ impl AppView {
             }
         }
         self.mark_dirty();
+    }
+
+    /// Ensure the helper dex is on the device and the main-display
+    /// guard is running with the current cast package allow-list.
+    /// Called when a virtual card binds its display; failures log
+    /// and leave the dumpsys fallback guard in charge.
+    pub(super) fn ensure_helper_guard(&mut self, serial: &str) {
+        if !self.helpers.pushed.contains(serial) {
+            match helper::push_helper(&self.adb, serial) {
+                Ok(len) => {
+                    self.helpers.pushed.insert(serial.to_string());
+                    self.log(
+                        LogLevel::Ok,
+                        format!("设备端 helper 已推送到 {serial}（{len} 字节，图标/锁定/主屏守护共用）"),
+                    );
+                }
+                Err(e) => {
+                    self.log(
+                        LogLevel::Warn,
+                        format!("设备端 helper 推送失败（{e}），虚拟屏锁定改用 PC 端 dumpsys 守护兜底"),
+                    );
+                    return;
+                }
+            }
+        }
+        // Allow-list = packages currently cast on this device.
+        let mut pkgs: Vec<String> = self
+            .cfg
+            .cards
+            .iter()
+            .filter(|c| {
+                c.serial == serial
+                    && c.kind == CardKind::Virtual
+                    && self.procs.pid_of(c.id).is_some()
+            })
+            .filter_map(|c| c.package.clone())
+            .collect();
+        pkgs.sort();
+        pkgs.dedup();
+        let allow = pkgs.join(",");
+        if self.helpers.allow_written.get(serial) != Some(&allow) {
+            if self
+                .adb
+                .push_bytes(serial, helper::ALLOW_REMOTE, allow.as_bytes())
+                .is_ok()
+            {
+                self.helpers
+                    .allow_written
+                    .insert(serial.to_string(), allow);
+            }
+        }
+        let alive = self
+            .helpers
+            .guards
+            .get_mut(serial)
+            .map(|p| p.is_alive())
+            .unwrap_or(false);
+        if !alive && !pkgs.is_empty() {
+            let (log_tx, _) = (self.proc_log_tx.clone(), ());
+            match helper::spawn_helper(
+                &self.runtime.adb,
+                serial,
+                &["guard".into(), helper::ALLOW_REMOTE.into()],
+                0,
+                log_tx,
+            ) {
+                Ok(proc) => {
+                    self.helpers.guards.insert(serial.to_string(), proc);
+                    self.log(
+                        LogLevel::Ok,
+                        format!("主屏守护已启动（{serial}，放行投屏 App：{}）", pkgs.join(", ")),
+                    );
+                }
+                Err(e) => self.log(LogLevel::Warn, e),
+            }
+        }
+    }
+
+    /// Start the on-device lock helper for a bound virtual card.
+    /// On failure the dumpsys guard remains the fallback.
+    pub(super) fn spawn_helper_lock(&mut self, card_id: u64, display_id: u32) {
+        if self.helpers.locks.contains_key(&card_id) {
+            return;
+        }
+        let Some(card) = self.cfg.cards.iter().find(|c| c.id == card_id).cloned()
+        else {
+            return;
+        };
+        let Some(package) = card.package.clone() else {
+            return;
+        };
+        self.ensure_helper_guard(&card.serial);
+        if !self.helpers.pushed.contains(&card.serial) {
+            return; // push failed; dumpsys fallback already logged
+        }
+        match helper::spawn_helper(
+            &self.runtime.adb,
+            &card.serial,
+            &[
+                "lock".into(),
+                package.clone(),
+                display_id.to_string(),
+            ],
+            card_id,
+            self.proc_log_tx.clone(),
+        ) {
+            Ok(proc) => {
+                self.helpers.locks.insert(card_id, proc);
+                self.log(
+                    LogLevel::Ok,
+                    format!(
+                        "{package} 设备端锁定已启动（display {display_id}，事件驱动挪回，无黑屏拉回）"
+                    ),
+                );
+            }
+            Err(e) => self.log(
+                LogLevel::Warn,
+                format!("{e}；虚拟屏锁定改用 PC 端 dumpsys 守护兜底"),
+            ),
+        }
     }
 
     /// Background: identify the new virtual display, bind it to the
@@ -795,6 +937,9 @@ impl AppView {
                 let card = self.cfg.cards.iter().find(|c| c.id == *card_id)?;
                 if self.procs.pid_of(*card_id).is_none() {
                     return None;
+                }
+                if self.helpers.locks.contains_key(card_id) {
+                    return None; // on-device helper is the primary lock
                 }
                 Some((
                     *card_id,
@@ -957,6 +1102,7 @@ impl AppView {
         // Final rectangle before the window disappears; persisted
         // below so 终止/关闭主屏幕 restores to this exact spot.
         self.capture_card_position(card_id);
+        self.helpers.stop_lock(card_id);
         self.pin.pinned_displays.remove(&card_id);
         self.pin.pin_cooldown.remove(&card_id);
         self.pin.pin_failures.remove(&card_id);
@@ -1414,22 +1560,15 @@ impl AppView {
 
     // ---------- volume ----------
     pub(super) fn apply_volume_to(&mut self, card_id: u64) {
-        let (Some(pid), Some(card)) = (
-            self.procs.pid_of(card_id),
-            self.cfg.cards.iter().find(|c| c.id == card_id),
-        ) else {
+        // Phone media volume is per-device: every cast window of
+        // the device follows it. Enqueue only; the worker
+        // coalesces slider bursts off the UI thread.
+        let Some(card) = self.cfg.cards.iter().find(|c| c.id == card_id) else {
             return;
         };
-        let vol = if self.cfg.volume_locked {
-            self.cfg.global_volume
-        } else {
-            card.volume
-        };
-        // Enqueue only: the volume worker coalesces bursts and
-        // applies off-thread with one WASAPI enumeration, so slider
-        // drags never block the UI. Session may not exist until
-        // audio starts; tick() retries periodically.
-        let _ = self.vol_tx.send((pid, vol));
+        let _ = self
+            .vol_tx
+            .send((card.serial.clone(), self.cfg.global_volume));
     }
 
     pub(super) fn on_global_volume(&mut self, v: u8) {
@@ -1462,7 +1601,7 @@ impl AppView {
         } else {
             self.log(
                 LogLevel::Info,
-                "全局音量锁定已关闭，各窗口可单独调节音量".into(),
+                "全局音量锁定已关闭（手机媒体音量为设备级，滑杆仍调手机音量）".into(),
             );
         }
         self.mark_dirty();
@@ -1512,11 +1651,27 @@ impl AppView {
             } else {
                 LogLevel::Info
             };
+            // Virtual display id straight from scrcpy stdout:
+            // bind + start the on-device lock without waiting for
+            // the dumpsys identification fallback.
+            if let Some(display_id) = helper::parse_new_display_id(&line) {
+                if self.procs.pid_of(card_id).is_some()
+                    && !self.pin.pinned_displays.contains_key(&card_id)
+                {
+                    self.pin.pinned_displays.insert(card_id, display_id);
+                    self.log(
+                        LogLevel::Ok,
+                        format!("[{title}] 虚拟屏 display {display_id} 已从 scrcpy 输出识别"),
+                    );
+                    self.spawn_helper_lock(card_id, display_id);
+                }
+            }
             self.log(level, format!("[{title}] {line}"));
         }
         let exited = self.procs.poll_exited();
         let any_exited = !exited.is_empty();
         for card_id in exited {
+            self.helpers.stop_lock(card_id);
             self.pin.pinned_displays.remove(&card_id);
             self.pin.pin_cooldown.remove(&card_id);
             self.pin.pin_failures.remove(&card_id);
@@ -1543,9 +1698,9 @@ impl AppView {
             self.save_config();
         }
         self.promote_encoder_queue();
-        // Mouse hover/scroll isolation: clicks/drags are control
-        // and pass through; hover-move and wheel only act on the
-        // foreground page (see window_state::mouse_guard).
+        // Window move/size-end events (SetWinEventHook, no
+        // global mouse hook): positions below are sampled every
+        // tick anyway; the event counter just documents activity.
         let scrcpy_pids: Vec<u32> = self
             .procs
             .running_ids()
@@ -1553,30 +1708,7 @@ impl AppView {
             .filter_map(|id| self.procs.pid_of(id))
             .collect();
         window_state::update_scrcpy_pids(&scrcpy_pids);
-        // Surface mouse-hook (re)installs: Windows can silently
-        // remove a low-level hook after a slow callback, and the
-        // guard reinstalls proactively every 60s; log it instead
-        // of failing silently.
-        let (hook_alive, hook_installs, _) = window_state::hook_status();
-        if !scrcpy_pids.is_empty()
-            && hook_installs != self.ui.hook_installs_logged
-        {
-            self.ui.hook_installs_logged = hook_installs;
-            if hook_alive {
-                self.log(
-                    LogLevel::Info,
-                    format!(
-                        "鼠标 hover/滚动隔离钩子已安装（第 {hook_installs} 次，每 60 秒主动重装防系统静默摘除）"
-                    ),
-                );
-            } else {
-                self.log(
-                    LogLevel::Warn,
-                    "鼠标 hover/滚动隔离钩子安装失败，将自动重试；期间 hover/滚动可能串屏，点击控制不受影响"
-                        .into(),
-                );
-            }
-        }
+        let _ = window_state::move_event_count();
         // Track running scrcpy window rects every tick (500ms)
         // into the last-closed position table. Stopped cards are
         // not sampled: title matching could steal another
@@ -1597,12 +1729,8 @@ impl AppView {
         if self.tick_count % 6 == 0 {
             self.refresh_running_apps();
         }
-        // Re-apply locked volume periodically (sessions appear late).
-        if self.cfg.volume_locked && self.tick_count % 5 == 0 { // ~2.5s retry until the audio session exists
-            for id in self.procs.running_ids() {
-                self.apply_volume_to(id);
-            }
-        }
+        // No periodic volume retry: phone media volume applies
+        // immediately, no session-appears-late problem.
         if self.dirty_config && self.tick_count % 4 == 0 {
             self.save_config();
         }
@@ -1816,7 +1944,7 @@ impl AppView {
             }
             UiEvent::VolumeLog(msg) => {
                 if msg != self.ui.last_vol_msg {
-                    let level = if msg.starts_with("音量已应用") {
+                    let level = if msg.starts_with("手机媒体音量") {
                         LogLevel::Ok
                     } else {
                         LogLevel::Warn
@@ -1828,6 +1956,7 @@ impl AppView {
             UiEvent::DisplayPinned(card_id, display_id) => {
                 if self.procs.pid_of(card_id).is_some() {
                     self.pin.pinned_displays.insert(card_id, display_id);
+                    self.spawn_helper_lock(card_id, display_id);
                 }
             }
             UiEvent::PinLog(card_id, message, is_error) => {
