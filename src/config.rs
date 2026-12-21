@@ -1,18 +1,18 @@
-//! Persistent configuration (`config.json`) and shared data types.
+//! Persistent configuration and shared data types.
 //!
-//! Location policy: prefer `config.json` next to the exe (portable use);
-//! if that directory is not writable, fall back to
-//! `%APPDATA%\ScrcpyGpuiManager\config.json`.
+//! Single-file constraint: the exe must not create any other file, so
+//! the config JSON lives in the registry
+//! (`HKCU\Software\ScrcpyGpuiManager`, value `ConfigJson`), never in
+//! a `config.json` on disk.
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
 
-pub const APP_NAME: &str = "ScrcpyGpuiManager";
 pub const APP_TITLE: &str = "Scrcpy GPUI Manager";
 
 /// Default launch parameters. There is no parameter-settings UI:
-/// edit `params` in config.json to change them (defaults are the
-/// portrait 1080x1920/320, window height = screen height).
+/// edit `params` in the registry `ConfigJson` value to change them
+/// (defaults are the portrait 1080x1920/320, window height = screen
+/// height).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Params {
@@ -83,7 +83,6 @@ pub struct WindowCard {
     pub device_name: String,
     pub app_name: Option<String>,
     pub package: Option<String>,
-    pub icon_path: Option<String>,
     pub params: Params,
     pub volume: u8,
     pub pinned: bool,
@@ -110,7 +109,6 @@ impl Default for WindowCard {
             device_name: String::new(),
             app_name: None,
             package: None,
-            icon_path: None,
             params: Params::default(),
             volume: 70,
             pinned: false,
@@ -176,71 +174,131 @@ impl Default for AppConfig {
     }
 }
 
-fn exe_dir() -> Option<PathBuf> {
-    std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+/// Load config from the registry; any failure yields defaults.
+/// No file is read or created.
+pub fn load() -> AppConfig {
+    registry_read()
+        .and_then(|json| serde_json::from_str::<AppConfig>(&json).ok())
+        .unwrap_or_default()
 }
 
-fn appdata_dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join(APP_NAME))
+/// Save config to the registry. No file is created.
+pub fn save(cfg: &AppConfig) -> std::io::Result<()> {
+    let json = serde_json::to_string(cfg).unwrap_or_default();
+    registry_write(&json)
 }
 
-/// Directory that holds runtime files extracted from the exe:
-/// `%LOCALAPPDATA%\ScrcpyGpuiManager\runtime\`.
-pub fn runtime_dir() -> PathBuf {
-    let base = std::env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir);
-    base.join(APP_NAME).join("runtime")
+#[cfg(windows)]
+const REG_SUBKEY: &str = "Software\\ScrcpyGpuiManager";
+#[cfg(windows)]
+const REG_VALUE: &str = "ConfigJson";
+
+#[cfg(windows)]
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
-/// Local cache for app icons: `%LOCALAPPDATA%\ScrcpyGpuiManager\icons\`.
-pub fn icon_cache_dir() -> PathBuf {
-    runtime_dir()
-        .parent()
-        .map(|p| p.join("icons"))
-        .unwrap_or_else(|| std::env::temp_dir().join("scrcpy-gpui-icons"))
-}
-
-fn dir_writable(dir: &PathBuf) -> bool {
-    let probe = dir.join(".scrcpy-gpui-write-test");
-    match std::fs::write(&probe, b"") {
-        Ok(()) => {
-            let _ = std::fs::remove_file(&probe);
-            true
+#[cfg(windows)]
+fn registry_read() -> Option<String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        REG_SZ,
+    };
+    unsafe {
+        let subkey = wide(REG_SUBKEY);
+        let value = wide(REG_VALUE);
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut key,
+        )
+        .0 != 0
+        {
+            return None;
         }
-        Err(_) => false,
-    }
-}
-
-/// Resolve where config.json lives, creating the fallback dir if needed.
-pub fn config_path() -> PathBuf {
-    if let Some(dir) = exe_dir() {
-        let candidate = dir.join("config.json");
-        if candidate.exists() || dir_writable(&dir) {
-            return candidate;
+        let mut kind = REG_SZ;
+        let mut len: u32 = 0;
+        let sized = RegQueryValueExW(
+            key,
+            PCWSTR(value.as_ptr()),
+            None,
+            Some(&mut kind),
+            None,
+            Some(&mut len),
+        );
+        if sized.0 != 0 || len == 0 {
+            let _ = RegCloseKey(key);
+            return None;
         }
+        let mut buf = vec![0u8; len as usize];
+        let read = RegQueryValueExW(
+            key,
+            PCWSTR(value.as_ptr()),
+            None,
+            Some(&mut kind),
+            Some(buf.as_mut_ptr()),
+            Some(&mut len),
+        );
+        let _ = RegCloseKey(key);
+        if read.0 != 0 {
+            return None;
+        }
+        buf.truncate(len as usize);
+        let units: Vec<u16> = buf
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .take_while(|u| *u != 0)
+            .collect();
+        String::from_utf16(&units).ok()
     }
-    let dir = appdata_dir().unwrap_or_else(std::env::temp_dir);
-    let _ = std::fs::create_dir_all(&dir);
-    dir.join("config.json")
 }
 
-pub fn load() -> (AppConfig, PathBuf) {
-    let path = config_path();
-    let cfg = std::fs::read_to_string(&path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<AppConfig>(&s).ok())
-        .unwrap_or_default();
-    (cfg, path)
+#[cfg(windows)]
+fn registry_write(json: &str) -> std::io::Result<()> {
+    use windows::core::PCWSTR;
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE,
+        REG_OPTION_NON_VOLATILE, REG_SZ,
+    };
+    unsafe {
+        let subkey = wide(REG_SUBKEY);
+        let value = wide(REG_VALUE);
+        let data = wide(json);
+        let bytes: Vec<u8> = data.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let mut key = HKEY::default();
+        let created = RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            Some(0),
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut key,
+            None,
+        );
+        if created.0 != 0 {
+            return Err(std::io::Error::from_raw_os_error(created.0 as i32));
+        }
+        let set = RegSetValueExW(key, PCWSTR(value.as_ptr()), Some(0), REG_SZ, Some(&bytes));
+        let _ = RegCloseKey(key);
+        if set.0 != 0 {
+            return Err(std::io::Error::from_raw_os_error(set.0 as i32));
+        }
+        Ok(())
+    }
 }
 
-pub fn save(cfg: &AppConfig, path: &PathBuf) -> std::io::Result<()> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, serde_json::to_string_pretty(cfg).unwrap_or_default())?;
-    std::fs::rename(&tmp, path)
+#[cfg(not(windows))]
+fn registry_read() -> Option<String> {
+    None
+}
+
+#[cfg(not(windows))]
+fn registry_write(_json: &str) -> std::io::Result<()> {
+    Ok(())
 }

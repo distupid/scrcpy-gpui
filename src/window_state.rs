@@ -24,7 +24,8 @@ mod imp {
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        GetWindowThreadProcessId, IsWindowVisible, IsZoomed,
+        GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed,
+        SetForegroundWindow, ShowWindow, SW_RESTORE,
     };
 
     struct Search {
@@ -98,6 +99,26 @@ mod imp {
         snap.by_title.get(title).map(|(_, r)| *r)
     }
 
+    /// Bring a scrcpy window (matched by PID, fallback title) to the
+    /// foreground, restoring it first if minimized. Task-list
+    /// single-click action. Returns false when no window matches.
+    pub fn bring_to_front(pid: Option<u32>, title: &str) -> bool {
+        let snap = snapshot();
+        let hwnd_isize = pid
+            .and_then(|pid| snap.by_pid.get(&pid).map(|(h, _)| *h))
+            .or_else(|| snap.by_title.get(title).map(|(h, _)| *h));
+        let Some(hwnd_isize) = hwnd_isize else {
+            return false;
+        };
+        let hwnd = HWND(hwnd_isize as *mut std::ffi::c_void);
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd).as_bool()
+        }
+    }
+
     pub fn screen_height() -> i32 {
         use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CYSCREEN};
         unsafe { GetSystemMetrics(SM_CYSCREEN) }
@@ -105,11 +126,15 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{rect_for_pid_or_title, screen_height};
+pub use imp::{bring_to_front, rect_for_pid_or_title, screen_height};
 
 #[cfg(not(windows))]
 pub fn rect_for_pid_or_title(_pid: Option<u32>, _title: &str) -> Option<WindowRect> {
     None
+}
+#[cfg(not(windows))]
+pub fn bring_to_front(_pid: Option<u32>, _title: &str) -> bool {
+    false
 }
 #[cfg(not(windows))]
 pub fn screen_height() -> i32 {

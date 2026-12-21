@@ -1,7 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 //! Scrcpy GPUI Manager entry point.
-//! Single instance (named mutex) -> extract embedded runtime -> GPUI window.
+//! Single instance (named mutex) -> temp-extract embedded runtime
+//! (deleted on exit; single-file constraint) -> GPUI window.
 
 mod app;
 mod apps;
@@ -29,7 +30,7 @@ fn main() {
         InstanceGuard::AlreadyRunning => return, // existing window activated
     };
 
-    let (cfg, cfg_path) = config::load();
+    let cfg = config::load();
     let (runtime, startup_logs) = scrcpy::ensure_runtime();
     let (main_w, main_h) = (cfg.main_w.max(960.0), cfg.main_h.max(600.0));
     let (main_x, main_y) = (cfg.main_x, cfg.main_y);
@@ -57,14 +58,15 @@ fn main() {
             },
             move |window, cx| {
                 let entity = cx.new(|cx| {
-                    AppView::new(window, cx, cfg, cfg_path, runtime, startup_logs)
+                    AppView::new(window, cx, cfg, runtime, startup_logs)
                 });
                 *root_in_window.borrow_mut() = Some(entity.clone());
                 entity
             },
         )
         .detach_and_log_err(cx);
-        // On quit: kill every scrcpy child and the adb server, save config.
+        // On quit: kill scrcpy children + adb server, save config to
+        // the registry, delete the temp runtime extraction.
         cx.on_app_quit(move |cx| {
             if let Some(entity) = root.borrow().as_ref() {
                 entity.update(cx, |view, _| view.shutdown());

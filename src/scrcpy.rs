@@ -1,4 +1,5 @@
-//! Embedded runtime extraction + scrcpy process management.
+//! Embedded runtime (per-run temp extraction, deleted on exit) +
+//! scrcpy process management.
 //!
 //! Version facts (verified against Genymobile/scrcpy release notes):
 //! - Audio forwarding: scrcpy 2.0+
@@ -8,7 +9,7 @@
 //! - Bundled assets are the official scrcpy v5.1 win64 build; see
 //!   assets/README.md for source URL and SHA256.
 
-use crate::config::{runtime_dir, CardKind, Params, WindowCard};
+use crate::config::{CardKind, Params, WindowCard};
 use crate::device::{run_hidden, Adb};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader};
@@ -24,53 +25,48 @@ pub struct Runtime {
     pub dir: PathBuf,
     pub scrcpy: PathBuf,
     pub adb: PathBuf,
+    /// True when `dir` is our per-run temp extraction that must be
+    /// deleted on exit (single-file constraint).
+    cleanup: bool,
 }
 
-/// Extract embedded assets to `%LOCALAPPDATA%\ScrcpyGpuiManager\runtime\`
-/// on first run (and whenever a file's size differs, e.g. after upgrade).
-/// If nothing was embedded, fall back to scrcpy/adb found next to the exe
-/// or on PATH, so a developer build still works.
+impl Runtime {
+    /// Delete the temporary runtime extraction. Called on shutdown
+    /// after scrcpy children and the adb server are stopped; retries
+    /// briefly because DLLs stay locked until those processes exit.
+    pub fn cleanup(&self) {
+        if !self.cleanup {
+            return;
+        }
+        for _ in 0..20 {
+            if std::fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.cleanup();
+    }
+}
+
+/// Extract the embedded scrcpy/adb into a per-run temp directory.
+///
+/// Why any file at all: Windows cannot load an exe/DLL from memory
+/// through any supported API, scrcpy loads its DLLs from its own
+/// directory, and it reads `scrcpy-server` from disk to push it.
+/// So the embedded binaries must briefly exist as real files. They
+/// go to `%TEMP%\ScrcpyGpuiManager-<pid>\`, stale leftovers from a
+/// crashed run are removed first (single-instance mutex is already
+/// held), and the directory is deleted on exit. Nothing is written
+/// next to the exe or under APPDATA/LOCALAPPDATA. If nothing was
+/// embedded, fall back to scrcpy/adb next to the exe or on PATH and
+/// create nothing.
 pub fn ensure_runtime() -> (Runtime, Vec<String>) {
-    let dir = runtime_dir();
     let mut log = Vec::new();
-    let _ = std::fs::create_dir_all(&dir);
-    let mut extracted = 0usize;
-    for (rel, bytes) in embedded::EMBEDDED_ASSETS {
-        let target = dir.join(rel);
-        let up_to_date = std::fs::metadata(&target)
-            .map(|m| m.len() == bytes.len() as u64)
-            .unwrap_or(false);
-        if !up_to_date {
-            if let Some(parent) = target.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            match std::fs::write(&target, bytes) {
-                Ok(()) => extracted += 1,
-                Err(e) => log.push(format!("解压运行时文件 {rel} 失败：{e}")),
-            }
-        }
-    }
-    if extracted > 0 {
-        log.push(format!(
-            "已将内嵌 scrcpy/adb 运行时解压到 {}（{extracted} 个文件）",
-            dir.display()
-        ));
-    }
-    let pick = |name: &str| -> PathBuf {
-        let in_runtime = dir.join(name);
-        if in_runtime.exists() {
-            return in_runtime;
-        }
-        if let Ok(exe) = std::env::current_exe() {
-            if let Some(parent) = exe.parent() {
-                let beside = parent.join(name);
-                if beside.exists() {
-                    return beside;
-                }
-            }
-        }
-        PathBuf::from(name) // PATH lookup
-    };
     if embedded::EMBEDDED_ASSETS.is_empty() {
         log.push(
             "警告：本 exe 未内嵌 scrcpy/adb（构建时 assets/ 为空）。\
@@ -78,12 +74,62 @@ pub fn ensure_runtime() -> (Runtime, Vec<String>) {
              正式构建请按 assets/README.md 放入官方文件后重新构建。"
                 .into(),
         );
+        let exe_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .unwrap_or_default();
+        let pick = |name: &str| -> PathBuf {
+            let beside = exe_dir.join(name);
+            if beside.exists() {
+                beside
+            } else {
+                PathBuf::from(name)
+            }
+        };
+        return (
+            Runtime {
+                scrcpy: pick("scrcpy.exe"),
+                adb: pick("adb.exe"),
+                dir: exe_dir,
+                cleanup: false,
+            },
+            log,
+        );
     }
+    let temp = std::env::temp_dir();
+    // Remove stale extractions from crashed runs (mutex held, so no
+    // other live instance owns them).
+    if let Ok(entries) = std::fs::read_dir(&temp) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with("ScrcpyGpuiManager-") {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    let dir = temp.join(format!("ScrcpyGpuiManager-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut extracted = 0usize;
+    for (rel, bytes) in embedded::EMBEDDED_ASSETS {
+        let target = dir.join(rel);
+        if let Some(parent) = target.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::write(&target, bytes) {
+            Ok(()) => extracted += 1,
+            Err(e) => log.push(format!("解压运行时文件 {rel} 失败：{e}")),
+        }
+    }
+    log.push(format!(
+        "内嵌 scrcpy/adb 已临时解压到 {}（{extracted} 个文件，退出时自动删除）",
+        dir.display()
+    ));
     (
         Runtime {
-            scrcpy: pick("scrcpy.exe"),
-            adb: pick("adb.exe"),
+            scrcpy: dir.join("scrcpy.exe"),
+            adb: dir.join("adb.exe"),
             dir,
+            cleanup: true,
         },
         log,
     )

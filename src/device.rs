@@ -78,6 +78,31 @@ pub fn run_hidden(program: &PathBuf, args: &[&str]) -> std::io::Result<CmdOutput
     })
 }
 
+/// Like `run_hidden` but returns raw stdout bytes (for streaming an
+/// APK into memory via `adb exec-out cat`, never touching disk).
+pub fn run_hidden_bytes(program: &PathBuf, args: &[&str]) -> std::io::Result<Vec<u8>> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output()?;
+    if out.status.success() {
+        Ok(out.stdout)
+    } else {
+        Err(std::io::Error::other(format!(
+            "exit {}",
+            out.status.code().unwrap_or(-1)
+        )))
+    }
+}
+
 /// Translate common adb/scrcpy failures into a Chinese hint. The raw output
 /// is always shown in the log as well; this is only the friendly summary.
 pub fn explain_error_zh(raw: &str) -> Option<&'static str> {
@@ -233,15 +258,10 @@ impl Adb {
         self.run(&full).map_err(|e| format!("无法运行 adb：{e}"))
     }
 
-    pub fn pull(&self, serial: &str, remote: &str, local: &PathBuf) -> Result<(), String> {
-        let local_s = local.to_string_lossy().into_owned();
-        let out = self
-            .run(&["-s", serial, "pull", remote, &local_s])
-            .map_err(|e| format!("无法运行 adb：{e}"))?;
-        if local.exists() {
-            Ok(())
-        } else {
-            Err(out.combined())
-        }
+    /// Stream a device file into memory (`adb exec-out cat`): no
+    /// local file is created, unlike `adb pull`.
+    pub fn exec_out_cat(&self, serial: &str, remote: &str) -> Result<Vec<u8>, String> {
+        run_hidden_bytes(&self.exe, &["-s", serial, "exec-out", "cat", remote])
+            .map_err(|e| format!("无法读取设备文件 {remote}：{e}"))
     }
 }

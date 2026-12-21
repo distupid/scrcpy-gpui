@@ -25,6 +25,8 @@ serde_json = "1"
 anyhow = "1"
 # Reading launcher PNGs out of pulled APKs (zip containers) for the icon cache.
 zip = { version = "2", default-features = false, features = ["deflate"] }
+# Adaptive-icon foreground/background compositing in memory (no icon files).
+image = { version = "0.25", default-features = false, features = ["png", "webp"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = [
@@ -45,6 +47,7 @@ windows = { version = "0.62", features = [
     "Win32_UI_HiDpi",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
 ] }
 
 [profile.release]

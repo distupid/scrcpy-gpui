@@ -8,12 +8,11 @@ use crate::device::{explain_error_zh, Adb, Device};
 use crate::scrcpy::{self, ProcessManager, Runtime};
 use crate::{display_pin, volume, window_state};
 use gpui::{
-    div, img, prelude::*, px, rgb, size, Bounds, ClipboardItem, Context,
-    Div, FocusHandle, FontWeight, KeyDownEvent, ObjectFit, SharedString,
-    TaskExt, TitlebarOptions, Window, WindowBounds, WindowOptions,
+    div, img, prelude::*, px, rgb, ClipboardItem, Context, Div, FocusHandle,
+    FontWeight, Image, KeyDownEvent, ObjectFit, SharedString, Window,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::time::Duration;
 
@@ -61,23 +60,16 @@ enum Field {
     Search,
 }
 
-/// What to do after an async app shell action (force-stop) finishes.
-enum AppFollow {
-    None,
-    LaunchVirtual(String),
-    LaunchMainScreen(String),
-}
-
 enum UiEvent {
     RunningApps(HashSet<String>, Vec<(String, u32)>, String),
-    AppShell(Result<String, String>, AppFollow),
-    PinLog(String, bool), // (message, is_error)
+    AppShell(Result<String, String>),
+    PinLog(Option<u64>, String, bool), // (card_id, message, is_error); empty message = guard done
     DisplayPinned(u64, u32), // card_id, virtual display id
     Devices(Result<Vec<Device>, String>),
     WifiConnected(Result<String, String>, String),
     Wireless(Result<(String, Vec<String>), String>),
     Apps(Result<(Vec<UserApp>, Vec<String>), String>, String),
-    Icons(Vec<(String, PathBuf)>),
+    Icons(Vec<(String, Arc<Image>)>),
 }
 
 fn now_hms() -> String {
@@ -106,7 +98,6 @@ fn now_hms() -> String {
 
 pub struct AppView {
     cfg: AppConfig,
-    cfg_path: PathBuf,
     runtime: Runtime,
     adb: Adb,
     procs: ProcessManager,
@@ -143,9 +134,16 @@ pub struct AppView {
     /// guard poll keeps the card's app pinned to it.
     pinned_displays: HashMap<u64, u32>,
     pin_check_in_flight: bool,
+    /// card_id -> earliest next pull-back attempt after a verified
+    /// failure, so a ROM that refuses every mechanism is retried
+    /// every ~5s instead of spamming dumpsys/log every guard tick.
+    pin_cooldown: HashMap<u64, std::time::Instant>,
     /// Volume worker: UI only enqueues (pid, volume); a background
     /// thread coalesces and applies via one WASAPI enumeration.
     vol_tx: Sender<(u32, u8)>,
+    /// Session-only in-memory icon cache: "serial|package" -> icon.
+    /// Icons are never written to disk (single-file constraint).
+    icon_cache: HashMap<String, Arc<Image>>,
 }
 
 impl AppView {
@@ -153,7 +151,6 @@ impl AppView {
         window: &mut Window,
         cx: &mut Context<Self>,
         mut cfg: AppConfig,
-        cfg_path: PathBuf,
         runtime: Runtime,
         startup_logs: Vec<String>,
     ) -> Self {
@@ -203,7 +200,6 @@ impl AppView {
         let (proc_log_tx, proc_log_rx) = channel();
         let mut view = Self {
             cfg,
-            cfg_path,
             runtime,
             adb,
             procs,
@@ -234,12 +230,14 @@ impl AppView {
             log_expanded: false,
             pinned_displays: HashMap::new(),
             pin_check_in_flight: false,
+            pin_cooldown: HashMap::new(),
             vol_tx,
+            icon_cache: HashMap::new(),
         };
         for line in startup_logs {
             view.log(LogLevel::Warn, line);
         }
-        view.log(LogLevel::Info, format!("运行时目录：{}", view.runtime.dir.display()));
+        view.log(LogLevel::Info, format!("临时运行时目录（退出删除）：{}", view.runtime.dir.display()));
         view.log(LogLevel::Info, view.scrcpy_version_label.clone());
         if view
             .procs
@@ -278,6 +276,8 @@ impl AppView {
         self.procs.kill_all();
         scrcpy::kill_adb_server(&self.runtime.adb);
         self.save_config();
+        // Single-file constraint: remove the temp runtime extraction.
+        self.runtime.cleanup();
     }
 
     fn log(&mut self, level: LogLevel, text: String) {
@@ -293,7 +293,7 @@ impl AppView {
     }
 
     fn save_config(&mut self) {
-        if let Err(e) = config::save(&self.cfg, &self.cfg_path) {
+        if let Err(e) = config::save(&self.cfg) {
             self.log(LogLevel::Err, format!("保存配置失败：{e}"));
         }
         self.dirty_config = false;
@@ -582,7 +582,15 @@ impl AppView {
                 self.status = format!("{} 运行中", card.title);
                 self.apply_volume_to(card_id);
                 if let (Some(before), Some(package)) = (pin_target, card.package.clone()) {
-                    self.spawn_display_pin(card_id, card.serial.clone(), package, before);
+                    let taken: HashSet<u32> =
+                        self.pinned_displays.values().copied().collect();
+                    self.spawn_display_pin(
+                        card_id,
+                        card.serial.clone(),
+                        package,
+                        before,
+                        taken,
+                    );
                 }
                 // scrcpy < 3.0 fallback: launch the app via monkey.
                 if let Some(pkg) = &card.package {
@@ -610,79 +618,137 @@ impl AppView {
         self.mark_dirty();
     }
 
-    /// Background: wait for the new virtual display to appear,
-    /// record its id for the guard, and make sure the app is on it
-    /// (am start --display) even if --start-app raced.
+    /// Background: identify the new virtual display, bind it to the
+    /// card immediately, and pull the app onto it if it landed
+    /// elsewhere. Identification prefers the fresh display the app's
+    /// task actually lives on (concurrent launches / system displays
+    /// made the old "max fresh id" pick wrong), then a single fresh
+    /// candidate, then the app task's non-zero display (reused id /
+    /// unparsable `dumpsys activity displays` on some ROMs).
     fn spawn_display_pin(
         &mut self,
         card_id: u64,
         serial: String,
         package: String,
         before: HashSet<u32>,
+        taken: HashSet<u32>,
     ) {
         let adb = Adb::new(self.runtime.adb.clone());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            for _ in 0..20 {
-                std::thread::sleep(Duration::from_millis(500));
+            // ~250ms polls for up to ~15s: bind as soon as the
+            // display exists instead of sleeping a fixed 500ms+.
+            for attempt in 0..60 {
+                std::thread::sleep(Duration::from_millis(250));
                 let now = display_pin::list_display_ids(&adb, &serial);
+                let tasks = display_pin::fetch_tasks(&adb, &serial);
+                let app_displays: Vec<u32> = tasks
+                    .iter()
+                    .filter(|t| t.package == package && t.display_id != 0)
+                    .map(|t| t.display_id)
+                    .collect();
                 let fresh: Vec<u32> = now
                     .difference(&before)
                     .copied()
-                    .filter(|id| *id != 0)
+                    .filter(|id| *id != 0 && !taken.contains(id))
                     .collect();
-                if let Some(display_id) = fresh.into_iter().max() {
-                    let _ = tx.send(UiEvent::DisplayPinned(card_id, display_id));
-                    // Ensure the app task sits on this display.
-                    let tasks = display_pin::fetch_tasks(&adb, &serial);
-                    let on_it = tasks
+                let chosen = fresh
+                    .iter()
+                    .find(|id| app_displays.contains(id))
+                    .copied()
+                    .or_else(|| {
+                        // Single fresh candidate: bind even before
+                        // the app task appears on it.
+                        if fresh.len() == 1 && attempt >= 3 {
+                            Some(fresh[0])
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        // Fallback after ~2s: the app task's own
+                        // non-zero display not owned by another card.
+                        if attempt >= 7 {
+                            app_displays
+                                .iter()
+                                .find(|id| !taken.contains(id))
+                                .copied()
+                        } else {
+                            None
+                        }
+                    });
+                let Some(display_id) = chosen else {
+                    continue;
+                };
+                let _ = tx.send(UiEvent::DisplayPinned(card_id, display_id));
+                let stray = display_pin::stray_tasks(&tasks, &package, display_id);
+                if stray.is_empty()
+                    && tasks
                         .iter()
-                        .any(|t| t.package == package && t.display_id == display_id);
-                    if !on_it {
-                        let task_id = tasks
+                        .any(|t| t.package == package && t.display_id == display_id)
+                {
+                    let _ = tx.send(UiEvent::PinLog(
+                        Some(card_id),
+                        format!("{package} 已固定在虚拟屏 display {display_id}，守护中（约 1 秒轮询，跳回主屏将自动拉回）"),
+                        false,
+                    ));
+                } else {
+                    let task_id = stray.first().and_then(|t| t.task_id).or_else(|| {
+                        tasks
                             .iter()
                             .find(|t| t.package == package)
-                            .and_then(|t| t.task_id);
-                        match display_pin::pull_back(&adb, &serial, &package, task_id, display_id)
-                        {
-                            Ok(how) => {
-                                let _ = tx.send(UiEvent::PinLog(
-                                    format!(
-                                        "已固定 {package} 到虚拟屏 display {display_id}（{how}）"
-                                    ),
-                                    false,
-                                ));
-                            }
-                            Err(e) => {
-                                let _ = tx.send(UiEvent::PinLog(e, true));
-                            }
+                            .and_then(|t| t.task_id)
+                    });
+                    match display_pin::pull_back(&adb, &serial, &package, task_id, display_id)
+                    {
+                        Ok(how) => {
+                            let _ = tx.send(UiEvent::PinLog(
+                                Some(card_id),
+                                format!(
+                                    "已固定 {package} 到虚拟屏 display {display_id}（{how}）"
+                                ),
+                                false,
+                            ));
                         }
-                    } else {
-                        let _ = tx.send(UiEvent::PinLog(
-                            format!("{package} 已固定在虚拟屏 display {display_id}，守护中（跳回主屏将自动拉回）"),
-                            false,
-                        ));
+                        Err(e) => {
+                            let _ = tx.send(UiEvent::PinLog(Some(card_id), e, true));
+                        }
                     }
-                    return;
                 }
+                return;
             }
             let _ = tx.send(UiEvent::PinLog(
-                format!("未能识别 {package} 的虚拟屏 display id，守护未启动（App 仍由 --start-app=+ 启动在虚拟屏）"),
+                Some(card_id),
+                format!("未能识别 {package} 的虚拟屏 display id，守护未启动（App 仍由 --start-app=+ 启动在虚拟屏；若发生跳转请复制日志反馈）"),
                 true,
             ));
         });
     }
 
-    /// Guard poll (background): every pinned card's app must stay on
-    /// its virtual display; if it migrated, pull it back.
+    /// Guard poll (background, ~1s): every pinned card's app must
+    /// stay on its virtual display. A foreground task of the package
+    /// on any other display counts as a jump — including a second
+    /// task opened on the main display while the old task remains on
+    /// the virtual display (the old guard missed that). Every jump
+    /// and pull-back result is logged; verified failures cool down
+    /// ~5s before retrying.
     fn spawn_pin_guard(&mut self) {
         if self.pin_check_in_flight || self.pinned_displays.is_empty() {
             return;
         }
+        let now = std::time::Instant::now();
         let targets: Vec<(u64, String, String, u32)> = self
             .pinned_displays
             .iter()
             .filter_map(|(card_id, display_id)| {
+                if self
+                    .pin_cooldown
+                    .get(card_id)
+                    .map(|until| *until > now)
+                    .unwrap_or(false)
+                {
+                    return None;
+                }
                 let card = self.cfg.cards.iter().find(|c| c.id == *card_id)?;
                 if self.procs.pid_of(*card_id).is_none() {
                     return None;
@@ -702,13 +768,14 @@ impl AppView {
         let adb = Adb::new(self.runtime.adb.clone());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
-            // Group by serial: one dumpsys per device.
+            // Group by serial: one dumpsys pair per device.
             let mut serials: Vec<String> = targets.iter().map(|t| t.1.clone()).collect();
             serials.sort();
             serials.dedup();
             for serial in serials {
+                let display_ids = display_pin::list_display_ids(&adb, &serial);
                 let tasks = display_pin::fetch_tasks(&adb, &serial);
-                for (_, _, package, display_id) in
+                for (card_id, _, package, display_id) in
                     targets.iter().filter(|t| t.1 == serial)
                 {
                     let mine: Vec<_> =
@@ -716,32 +783,80 @@ impl AppView {
                     if mine.is_empty() {
                         continue; // app closed; nothing to pin
                     }
-                    if mine.iter().any(|t| t.display_id == *display_id) {
+                    // Virtual display vanished (scrcpy recreated it
+                    // with a new id) and the app now lives on another
+                    // non-zero display: rebind instead of pulling
+                    // back to a dead display forever. Only trust a
+                    // non-empty id list that contains display 0.
+                    if display_ids.contains(&0) && !display_ids.contains(display_id) {
+                        if let Some(other) = mine
+                            .iter()
+                            .find(|t| t.display_id != 0 && t.is_foreground())
+                            .or_else(|| mine.iter().find(|t| t.display_id != 0))
+                            .map(|t| t.display_id)
+                        {
+                            let _ = tx.send(UiEvent::DisplayPinned(*card_id, other));
+                            let _ = tx.send(UiEvent::PinLog(
+                                Some(*card_id),
+                                format!(
+                                    "虚拟屏 display {display_id} 已消失，{package} 现位于 display {other}，守护已重新绑定"
+                                ),
+                                false,
+                            ));
+                            continue;
+                        }
+                        let _ = tx.send(UiEvent::PinLog(
+                            Some(*card_id),
+                            format!(
+                                "虚拟屏 display {display_id} 已消失且 {package} 不在其他虚拟屏，无法拉回（请关闭该窗口后双击 App 重新启动）"
+                            ),
+                            true,
+                        ));
+                        continue;
+                    }
+                    let stray = display_pin::stray_tasks(&tasks, package, *display_id);
+                    if stray.is_empty() {
                         continue; // still pinned
                     }
-                    let task_id = mine.first().and_then(|t| t.task_id);
-                    let from = mine.first().map(|t| t.display_id).unwrap_or(0);
-                    match display_pin::pull_back(&adb, &serial, package, task_id, *display_id) {
+                    let from: Vec<String> = {
+                        let mut v: Vec<u32> = stray.iter().map(|t| t.display_id).collect();
+                        v.sort();
+                        v.dedup();
+                        v.iter().map(|d| d.to_string()).collect()
+                    };
+                    let task_id = stray.first().and_then(|t| t.task_id);
+                    match display_pin::pull_back(&adb, &serial, package, task_id, *display_id)
+                    {
                         Ok(how) => {
                             let _ = tx.send(UiEvent::PinLog(
+                                Some(*card_id),
                                 format!(
-                                    "检测到 {package} 跳到 display {from}，已拉回虚拟屏 display {display_id}（{how}）"
+                                    "检测到 {package} 跳到 display {}，已拉回虚拟屏 display {display_id}（{how}）",
+                                    from.join("/")
                                 ),
                                 false,
                             ));
                         }
                         Err(e) => {
-                            let _ = tx.send(UiEvent::PinLog(e, true));
+                            let _ = tx.send(UiEvent::PinLog(
+                                Some(*card_id),
+                                format!(
+                                    "检测到 {package} 跳到 display {}，拉回失败：{e}（约 5 秒后重试）",
+                                    from.join("/")
+                                ),
+                                true,
+                            ));
                         }
                     }
                 }
             }
-            let _ = tx.send(UiEvent::PinLog(String::new(), false)); // guard done marker
+            let _ = tx.send(UiEvent::PinLog(None, String::new(), false)); // guard done marker
         });
     }
 
     fn stop_card(&mut self, card_id: u64) {
         self.pinned_displays.remove(&card_id);
+        self.pin_cooldown.remove(&card_id);
         if let Some(card) = self.cfg.cards.iter_mut().find(|c| c.id == card_id) {
             card.encoder_queued = false;
         }
@@ -757,15 +872,6 @@ impl AppView {
                 self.status = format!("{title} 已停止");
             }
         }
-    }
-
-    fn restart_card(&mut self, card_id: u64) {
-        // A running card restarts with its locked params in its own
-        // encoder slot; a stopped card goes through the normal gate
-        // (and queues if the device is already at the limit).
-        let was_running = self.procs.pid_of(card_id).is_some();
-        self.stop_card(card_id);
-        self.start_card_inner(card_id, was_running);
     }
 
     fn add_card(&mut self, mut card: WindowCard, autostart: bool) -> u64 {
@@ -810,7 +916,6 @@ impl AppView {
             device_name: self.designated_name(),
             app_name: Some(app.name.clone()),
             package: Some(app.package.clone()),
-            icon_path: app.icon_path.map(|p| p.to_string_lossy().into_owned()),
             borderless: params.borderless,
             pinned: params.always_on_top,
             x: 700,
@@ -898,8 +1003,8 @@ impl AppView {
             })
     }
 
-    /// Async `am force-stop`, then an optional follow-up launch.
-    fn spawn_force_stop(&mut self, package: &str, follow: AppFollow) {
+    /// Async `am force-stop`.
+    fn spawn_force_stop(&mut self, package: &str) {
         let Some(serial) = self.designated_serial() else {
             self.log(LogLevel::Warn, "请先在左侧指定一台设备。".into());
             return;
@@ -913,12 +1018,13 @@ impl AppView {
         let package = package.to_string();
         std::thread::spawn(move || {
             let result = display_pin::force_stop(&adb, &serial, &package);
-            let _ = tx.send(UiEvent::AppShell(result, follow));
+            let _ = tx.send(UiEvent::AppShell(result));
         });
     }
 
-    /// 终止: stop its scrcpy window(s) first (releases the encoder
-    /// slot and the pin guard), then force-stop the app itself.
+    /// 终止 (task-list double-click): stop its scrcpy window(s)
+    /// first (releases the encoder slot and the pin guard), remove
+    /// the card(s) from the task list, then force-stop the app.
     fn terminate_app(&mut self, package: &str) {
         let card_ids: Vec<u64> = self
             .cfg
@@ -927,186 +1033,75 @@ impl AppView {
             .filter(|c| c.package.as_deref() == Some(package))
             .map(|c| c.id)
             .collect();
-        for id in card_ids {
-            self.stop_card(id);
+        for id in &card_ids {
+            self.stop_card(*id);
         }
-        self.spawn_force_stop(package, AppFollow::None);
+        // Remove from the task list immediately (double-click 终止
+        // semantics); the force-stop below ends the app itself.
+        self.cfg.cards.retain(|c| !card_ids.contains(&c.id));
+        self.running_packages.remove(package);
+        self.app_displays.remove(package);
+        self.spawn_force_stop(package);
         self.status = format!("正在终止 {package}");
+        self.mark_dirty();
     }
 
-    /// 重启: a running virtual card restarts in its own locked
-    /// encoder slot (--start-app=+ force-stops first); an app on the
-    /// main screen restarts there; otherwise force-stop then launch
-    /// on a fresh virtual display.
-    fn restart_app(&mut self, package: &str) {
-        if let Some(card) = self
-            .cfg
-            .cards
-            .iter()
-            .find(|c| {
-                c.package.as_deref() == Some(package)
-                    && self.procs.pid_of(c.id).is_some()
-            })
-            .cloned()
-        {
-            self.log(
-                LogLevel::Info,
-                format!("重启 {}（复用原窗口与锁定参数）", card.title),
-            );
-            self.restart_card(card.id);
-            return;
-        }
-        let on_main = self
-            .app_displays
-            .get(package)
-            .map(|d| d.contains(&0))
-            .unwrap_or(false);
-        if on_main {
-            self.spawn_force_stop(
-                package,
-                AppFollow::LaunchMainScreen(package.to_string()),
-            );
-        } else {
-            // Clear queued/stopped cards for this app so the fresh
-            // launch is the single source of truth.
-            let card_ids: Vec<u64> = self
-                .cfg
-                .cards
-                .iter()
-                .filter(|c| c.package.as_deref() == Some(package))
-                .map(|c| c.id)
-                .collect();
-            for id in card_ids {
+    /// Task-list double-click on one entry. A card entry stops and
+    /// removes just that window; the app is force-stopped only when
+    /// no other running/queued card for the same package remains
+    /// (a queued card never launched the app, so removing it alone
+    /// must not kill an app running elsewhere). An entry without a
+    /// card (task started outside this tool) is force-stopped.
+    fn terminate_task(&mut self, card_id: Option<u64>, package: Option<&str>) {
+        match card_id {
+            Some(id) => {
+                let was_running = self.procs.pid_of(id).is_some();
+                let title = self
+                    .cfg
+                    .cards
+                    .iter()
+                    .find(|c| c.id == id)
+                    .map(|c| c.title.clone())
+                    .unwrap_or_default();
                 self.stop_card(id);
+                self.cfg.cards.retain(|c| c.id != id);
+                self.log(LogLevel::Info, format!("{title} 已从任务列表移除"));
+                if was_running {
+                    if let Some(pkg) = package {
+                        let still = self.cfg.cards.iter().any(|c| {
+                            c.package.as_deref() == Some(pkg)
+                                && (self.procs.pid_of(c.id).is_some() || c.encoder_queued)
+                        });
+                        if !still {
+                            self.running_packages.remove(pkg);
+                            self.app_displays.remove(pkg);
+                            self.spawn_force_stop(pkg);
+                        }
+                    }
+                }
+                self.status = format!("{title} 已终止并移除");
+                self.mark_dirty();
             }
-            self.spawn_force_stop(package, AppFollow::LaunchVirtual(package.to_string()));
-        }
-        self.status = format!("正在重启 {package}");
-    }
-
-
-    /// Start the (single, borderless) main-screen mirror for the
-    /// designated device if it is not already running/queued.
-    fn ensure_main_mirror(&mut self) {
-        let Some(serial) = self.designated_serial() else {
-            self.log(LogLevel::Warn, "请先在左侧指定一台设备。".into());
-            return;
-        };
-        if let Some(card) = self
-            .cfg
-            .cards
-            .iter()
-            .find(|c| c.kind == CardKind::Main && c.serial == serial)
-            .cloned()
-        {
-            if self.procs.pid_of(card.id).is_none() && !card.encoder_queued {
-                self.log(LogLevel::Info, "启动主屏幕镜像（无边框）".into());
-                self.start_card(card.id);
+            None => {
+                if let Some(pkg) = package {
+                    self.terminate_app(pkg);
+                }
             }
-            return;
         }
-        let params = self.cfg.params.clone();
-        let (win_w, win_h) = Self::portrait_window_size(&params);
-        let card = WindowCard {
-            kind: CardKind::Main,
-            title: "主屏幕".into(),
-            serial,
-            device_name: self.designated_name(),
-            borderless: true,
-            pinned: params.always_on_top,
-            x: 300,
-            y: 0,
-            w: win_w,
-            h: win_h,
-            params,
-            ..WindowCard::default()
-        };
-        self.log(LogLevel::Info, "启动主屏幕镜像（无边框）".into());
-        self.add_card(card, true);
     }
 
-    /// 主屏幕: first make sure the main-screen mirror window is
-    /// running (borderless, no Windows title), then open the app
-    /// on display 0. Any virtual-display pin for this app is
-    /// released first, otherwise the guard would pull it straight
-    /// back; the empty virtual window keeps its encoder slot until
-    /// stopped (logged, not hidden).
-    fn launch_app_main_screen(&mut self, package: &str) {
-        self.ensure_main_mirror();
-        let pinned_cards: Vec<u64> = self
-            .cfg
-            .cards
-            .iter()
-            .filter(|c| {
-                c.package.as_deref() == Some(package)
-                    && self.pinned_displays.contains_key(&c.id)
-            })
-            .map(|c| c.id)
-            .collect();
-        for id in &pinned_cards {
-            self.pinned_displays.remove(id);
-        }
-        if !pinned_cards.is_empty() {
-            self.log(
-                LogLevel::Warn,
-                "已解除虚拟屏固定守护，App 将移到主屏幕；空虚拟屏窗口仍占用编码器，终止该 App 可释放。".into(),
-            );
-        }
-        self.spawn_start_on_main_screen(package);
-    }
-
-    fn spawn_start_on_main_screen(&mut self, package: &str) {
-        let Some(serial) = self.designated_serial() else {
-            self.log(LogLevel::Warn, "请先在左侧指定一台设备。".into());
-            return;
-        };
-        self.log(
-            LogLevel::Cmd,
-            format!("$ adb -s {serial} shell am start --display 0 -n {package}/<launcher>"),
-        );
-        let adb = Adb::new(self.runtime.adb.clone());
-        let tx = self.tx.clone();
-        self.status = format!("正在主屏幕启动 {package}");
-        let package = package.to_string();
-        std::thread::spawn(move || {
-            let result = display_pin::start_on_display(&adb, &serial, &package, 0);
-            let _ = tx.send(UiEvent::AppShell(result, AppFollow::None));
-        });
-    }
-
-
-    /// 弹出纯文本保存窗口: a separate window prefilled with the
-    /// current log as plain text; editable, 保存 writes a .txt file
-    /// next to config.json.
-    fn open_text_window(&mut self, cx: &mut Context<Self>) {
+    /// 复制日志到剪贴板 (plain text). No file is created; the user
+    /// pastes it wherever they want (single-file constraint).
+    fn copy_log_to_clipboard(&mut self, cx: &mut Context<Self>) {
         let text = self
             .logs
             .iter()
             .map(|l| format!("[{}] {}", l.time, l.text))
             .collect::<Vec<_>>()
             .join("\n");
-        let dir = self
-            .cfg_path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(std::env::temp_dir);
-        let bounds = Bounds::centered(None, size(px(720.), px(560.)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                titlebar: Some(TitlebarOptions {
-                    title: Some(SharedString::from("纯文本保存")),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            move |window, cx| {
-                window.focus(&cx.focus_handle(), cx);
-                cx.new(|cx| TextSaveView::new(text, dir, cx))
-            },
-        )
-        .detach_and_log_err(cx);
-        self.status = "已弹出纯文本保存窗口".into();
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.status = "日志已复制到剪贴板".into();
+        self.log(LogLevel::Ok, "日志纯文本已复制到剪贴板（未创建文件）".into());
     }
 
     fn stop_all(&mut self) {
@@ -1134,13 +1129,13 @@ impl AppView {
         } else if self.cfg.cards.is_empty() {
             self.log(
                 LogLevel::Warn,
-                "没有可恢复的上次会话记录（config.json 中无窗口卡片）。".into(),
+                "没有可恢复的上次会话记录（注册表配置中无窗口卡片）。".into(),
             );
         } else {
             self.log(
                 LogLevel::Ok,
                 format!(
-                    "已按 config.json 恢复上次会话：{} 个窗口卡片、指定设备与参数（未自动投屏）",
+                    "已按已保存配置恢复上次会话：{} 个窗口卡片、指定设备与参数（未自动投屏）",
                     self.cfg.cards.len()
                 ),
             );
@@ -1251,6 +1246,7 @@ impl AppView {
         }
         for card_id in self.procs.poll_exited() {
             self.pinned_displays.remove(&card_id);
+            self.pin_cooldown.remove(&card_id);
             if let Some(title) = self
                 .cfg
                 .cards
@@ -1287,8 +1283,9 @@ impl AppView {
                 }
             }
         }
-        // Virtual-display pin guard (~every 2s, background thread).
-        if self.tick_count % 4 == 0 {
+        // Virtual-display pin guard (~every 1s, background thread;
+        // in-flight flag prevents overlapping dumpsys runs).
+        if self.tick_count % 2 == 0 {
             self.spawn_pin_guard();
         }
         // Running-app dots refresh (~every 3s, background thread).
@@ -1416,11 +1413,19 @@ impl AppView {
                         }
                         self.apps = apps;
                         self.apps_fetched_for = Some(serial.clone());
-                        // Background icon extraction for cache misses.
+                        // Fill icons from the in-memory cache; extract
+                        // the rest in background (APK streamed into
+                        // memory, nothing written to disk).
+                        for app in self.apps.iter_mut() {
+                            let key = format!("{serial}|{}", app.package);
+                            if let Some(icon) = self.icon_cache.get(&key) {
+                                app.icon = Some(icon.clone());
+                            }
+                        }
                         let missing: Vec<UserApp> = self
                             .apps
                             .iter()
-                            .filter(|a| a.icon_path.is_none())
+                            .filter(|a| a.icon.is_none())
                             .cloned()
                             .collect();
                         if !missing.is_empty() {
@@ -1444,12 +1449,15 @@ impl AppView {
                 if !done.is_empty() {
                     self.log(
                         LogLevel::Ok,
-                        format!("已缓存 {} 个 App 图标到本地", done.len()),
+                        format!("已在内存缓存 {} 个 App 图标（不落盘）", done.len()),
                     );
                 }
-                for (package, path) in done {
+                let serial = self.apps_fetched_for.clone().unwrap_or_default();
+                for (package, icon) in done {
+                    self.icon_cache
+                        .insert(format!("{serial}|{package}"), icon.clone());
                     if let Some(app) = self.apps.iter_mut().find(|a| a.package == package) {
-                        app.icon_path = Some(path);
+                        app.icon = Some(icon);
                     }
                 }
             }
@@ -1467,21 +1475,9 @@ impl AppView {
                     self.app_displays = displays;
                 }
             }
-            UiEvent::AppShell(result, follow) => {
+            UiEvent::AppShell(result) => {
                 match result {
-                    Ok(text) => {
-                        self.log(LogLevel::Ok, text);
-                        match follow {
-                            AppFollow::None => {}
-                            AppFollow::LaunchVirtual(package) => {
-                                self.selected_app = Some(package.clone());
-                                self.launch_app_virtual(&package);
-                            }
-                            AppFollow::LaunchMainScreen(package) => {
-                                self.launch_app_main_screen(&package);
-                            }
-                        }
-                    }
+                    Ok(text) => self.log(LogLevel::Ok, text),
                     Err(e) => self.log(LogLevel::Err, e),
                 }
                 // Refresh status badges promptly after an action.
@@ -1492,10 +1488,20 @@ impl AppView {
                     self.pinned_displays.insert(card_id, display_id);
                 }
             }
-            UiEvent::PinLog(message, is_error) => {
+            UiEvent::PinLog(card_id, message, is_error) => {
                 if message.is_empty() {
                     self.pin_check_in_flight = false;
                 } else {
+                    if let Some(id) = card_id {
+                        if is_error {
+                            self.pin_cooldown.insert(
+                                id,
+                                std::time::Instant::now() + Duration::from_secs(5),
+                            );
+                        } else {
+                            self.pin_cooldown.remove(&id);
+                        }
+                    }
                     self.log(
                         if is_error { LogLevel::Warn } else { LogLevel::Ok },
                         message,
@@ -1598,8 +1604,8 @@ fn field_label(label: &str) -> Div {
         .child(label.to_string())
 }
 
-fn app_icon(name: &str, color: u32, size_px: f32, icon_path: Option<&PathBuf>) -> Div {
-    if let Some(path) = icon_path {
+fn app_icon(name: &str, color: u32, size_px: f32, icon: Option<&Arc<Image>>) -> Div {
+    if let Some(icon) = icon {
         return div()
             .w(px(size_px))
             .h(px(size_px))
@@ -1610,7 +1616,7 @@ fn app_icon(name: &str, color: u32, size_px: f32, icon_path: Option<&PathBuf>) -
             .items_center()
             .justify_center()
             .child(
-                img(path.clone())
+                img(icon.clone())
                     .w(px(size_px))
                     .h(px(size_px))
                     .object_fit(ObjectFit::Cover),
@@ -1903,9 +1909,9 @@ impl AppView {
                         )),
                     )
                     .child(
-                        base_btn("📝 纯文本", BtnVariant::Default).on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                        base_btn("📋 复制日志", BtnVariant::Default).on_mouse_down(gpui::MouseButton::Left, cx.listener(
                             |this, _: &gpui::MouseDownEvent, _, cx| {
-                                this.open_text_window(cx);
+                                this.copy_log_to_clipboard(cx);
                                 cx.notify();
                             },
                         )),
@@ -2452,27 +2458,16 @@ impl AppView {
         section.child(div().px_4().pb_4().child(controls).child(grid))
     }
 
-    /// One enlarged app entry: big icon, name/package, status badge,
-    /// and an always-visible action row wired to real adb/scrcpy
-    /// operations (新虚拟屏 / 主屏幕 / 重启 / 终止).
+    /// One enlarged app entry: big icon, name/package, status badge.
+    /// Single-click selects, double-click launches on a new virtual
+    /// display (the four action buttons were removed; termination
+    /// lives in the right-hand task list).
     fn render_app_cell(&mut self, cx: &mut Context<Self>, app: &UserApp) -> Div {
         let selected = self.selected_app.as_deref() == Some(app.package.as_str());
         let running = self.app_is_running(&app.package);
         let (status_label, status_bg, status_text, status_dot) =
             self.app_status(&app.package);
         let package = app.package.clone();
-        let pkg_virtual = package.clone();
-        let pkg_main = package.clone();
-        let pkg_restart = package.clone();
-        let pkg_terminate = package.clone();
-        let action_btn = |label: &str, variant: BtnVariant, enabled: bool| {
-            base_btn(label.to_string(), variant)
-                .flex_1()
-                .min_h(px(32.))
-                .px_1()
-                .text_size(px(12.5))
-                .opacity(if enabled { 1.0 } else { 0.45 })
-        };
         div()
             .w(px(344.))
             .flex()
@@ -2514,7 +2509,7 @@ impl AppView {
                         div()
                             .relative()
                             .flex_shrink_0()
-                            .child(app_icon(&app.name, app.color, 56., app.icon_path.as_ref()))
+                            .child(app_icon(&app.name, app.color, 56., app.icon.as_ref()))
                             .when(running, |d| {
                                 d.child(
                                     div()
@@ -2587,52 +2582,264 @@ impl AppView {
                             ),
                     ),
             )
-            .child(
-                div()
-                    .flex()
-                    .gap_1()
-                    .child(
-                        action_btn("▶ 虚拟屏", BtnVariant::Primary, true)
-                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.selected_app = Some(pkg_virtual.clone());
-                                this.launch_app_virtual(&pkg_virtual);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        action_btn("主屏幕", BtnVariant::Default, true)
-                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.selected_app = Some(pkg_main.clone());
-                                this.launch_app_main_screen(&pkg_main);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        action_btn("⟲ 重启", BtnVariant::Default, running)
-                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.selected_app = Some(pkg_restart.clone());
-                                this.restart_app(&pkg_restart);
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        action_btn("■ 终止", BtnVariant::Danger, running)
-                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                this.selected_app = Some(pkg_terminate.clone());
-                                this.terminate_app(&pkg_terminate);
-                                cx.notify();
-                            })),
-                    ),
-            )
     }
 
-    // ---------- center: window cards ----------
 
-    // ---------- right column: params ----------
+    // ---------- right column: current launched-app task list ----------
+    /// 当前启动App任务列表: every running/queued window card on the
+    /// designated device, plus apps with a live activity task that
+    /// were started outside this tool. Single-click selects (and
+    /// brings the scrcpy window to front); double-click terminates
+    /// the entry and removes it from the list.
+    fn render_right_tasks(&mut self, cx: &mut Context<Self>) -> Div {
+        struct Entry {
+            card_id: Option<u64>,
+            package: Option<String>,
+            name: String,
+            detail: String,
+            status: String,
+            status_bg: u32,
+            status_text: u32,
+            status_dot: u32,
+            icon_name: String,
+            icon_color: u32,
+            icon: Option<Arc<Image>>,
+            pid: Option<u32>,
+            title: String,
+        }
+        let serial = self.designated_serial();
+        let mut entries: Vec<Entry> = Vec::new();
+        let mut card_packages: HashSet<String> = HashSet::new();
+        for card in &self.cfg.cards {
+            if serial.as_deref() != Some(card.serial.as_str()) {
+                continue;
+            }
+            let pid = self.procs.pid_of(card.id);
+            if pid.is_none() && !card.encoder_queued {
+                continue;
+            }
+            if let Some(pkg) = &card.package {
+                card_packages.insert(pkg.clone());
+            }
+            let (status, status_bg, status_text, status_dot) = if card.encoder_queued {
+                (
+                    format!(
+                        "排队等待编码器 {}/{}",
+                        self.encoder_used(&card.serial, 0),
+                        self.encoder_limit()
+                    ),
+                    0x2e2a1c,
+                    0xe8c98a,
+                    AMBER,
+                )
+            } else if card.kind == CardKind::Virtual {
+                let label = match self.pinned_displays.get(&card.id) {
+                    Some(d) => format!("虚拟屏运行中 · display {d}"),
+                    None => "虚拟屏运行中".into(),
+                };
+                (label, 0x241f3d, PURPLE, PURPLE)
+            } else {
+                ("主镜像运行中".into(), ACCENT_DIM, 0xbcd8ff, ACCENT)
+            };
+            let app = card
+                .package
+                .as_ref()
+                .and_then(|pkg| self.apps.iter().find(|a| &a.package == pkg));
+            entries.push(Entry {
+                card_id: Some(card.id),
+                package: card.package.clone(),
+                name: card
+                    .app_name
+                    .clone()
+                    .unwrap_or_else(|| card.title.clone()),
+                detail: card
+                    .package
+                    .clone()
+                    .unwrap_or_else(|| card.serial.clone()),
+                status,
+                status_bg,
+                status_text,
+                status_dot,
+                icon_name: app.map(|a| a.name.clone()).unwrap_or_else(|| card.title.clone()),
+                icon_color: app.map(|a| a.color).unwrap_or(ACCENT),
+                icon: app.and_then(|a| a.icon.clone()),
+                pid,
+                title: card.title.clone(),
+            });
+        }
+        // Apps with a live task but no card here (started on the
+        // phone / main screen outside this tool).
+        for app in &self.apps {
+            if card_packages.contains(&app.package)
+                || !self.app_displays.contains_key(&app.package)
+            {
+                continue;
+            }
+            let (status, status_bg, status_text, status_dot) =
+                self.app_status(&app.package);
+            entries.push(Entry {
+                card_id: None,
+                package: Some(app.package.clone()),
+                name: app.name.clone(),
+                detail: app.package.clone(),
+                status,
+                status_bg,
+                status_text,
+                status_dot,
+                icon_name: app.name.clone(),
+                icon_color: app.color,
+                icon: app.icon.clone(),
+                pid: None,
+                title: app.name.clone(),
+            });
+        }
+        let count = entries.len();
+        let encoder_line = format!(
+            "编码器占用 {}/{} 路",
+            serial
+                .as_deref()
+                .map(|s| self.encoder_used(s, 0))
+                .unwrap_or(0),
+            self.encoder_limit()
+        );
+        let mut list = div()
+            .flex_1()
+            .min_h_0()
+            .id("tasks-scroll")
+            .overflow_y_scroll()
+            .px_3()
+            .pb_3()
+            .flex()
+            .flex_col()
+            .gap_2();
+        if entries.is_empty() {
+            list = list.child(
+                div()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(BORDER_SOFT))
+                    .bg(rgb(PANEL3))
+                    .px_3()
+                    .py_4()
+                    .text_size(px(12.5))
+                    .text_color(rgb(MUTED))
+                    .child("暂无启动中的 App。双击中间的 App 条目，在新虚拟屏启动后会出现在这里。"),
+            );
+        }
+        for entry in entries {
+            let selected = entry.package.is_some()
+                && self.selected_app.as_deref() == entry.package.as_deref();
+            let card_id = entry.card_id;
+            let package = entry.package.clone();
+            let pid = entry.pid;
+            let title = entry.title.clone();
+            list = list.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(rgb(if selected { ACCENT } else { BORDER_SOFT }))
+                    .bg(rgb(if selected { ACCENT_DIM } else { PANEL3 }))
+                    .px_2()
+                    .py_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(PANEL2)).border_color(rgb(0x3d4654)))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                            if let Some(pkg) = &package {
+                                this.selected_app = Some(pkg.clone());
+                            }
+                            if event.click_count >= 2 {
+                                this.terminate_task(card_id, package.as_deref());
+                            } else if let Some(pid) = pid {
+                                window_state::bring_to_front(Some(pid), &title);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(app_icon(&entry.icon_name, entry.icon_color, 40., entry.icon.as_ref()))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(entry.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(FAINT))
+                                    .child(entry.detail.clone()),
+                            )
+                            .child(
+                                div()
+                                    .mt_1()
+                                    .flex()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_1()
+                                            .min_h(px(18.))
+                                            .px_2()
+                                            .rounded_full()
+                                            .bg(rgb(entry.status_bg))
+                                            .text_size(px(11.))
+                                            .text_color(rgb(entry.status_text))
+                                            .child(dot(entry.status_dot, 6.))
+                                            .child(entry.status.clone()),
+                                    ),
+                            ),
+                    ),
+            );
+        }
+        div()
+            .w(px(300.))
+            .flex_shrink_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .border_l_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .child(
+                div()
+                    .px_3()
+                    .pt_3()
+                    .pb_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("当前启动App"),
+                            )
+                            .when(count > 0, |d| {
+                                d.child(badge(format!("{count} 个任务"), 0x1c2b23, 0x8fd6ae))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .mt_1()
+                            .text_size(px(11.5))
+                            .text_color(rgb(FAINT))
+                            .child(format!("{encoder_line} · 单击选中/置前 · 双击终止并移除")),
+                    ),
+            )
+            .child(list)
+    }
 
     // ---------- footer: log drawer + status ----------
     // Only the log remains: clicking it expands the drawer upward
@@ -2729,9 +2936,9 @@ impl AppView {
                 .child(div().flex_1())
                 .when(active, |d| {
                     d.child(
-                        base_btn("📝 纯文本保存", BtnVariant::Ghost).on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                        base_btn("📋 复制日志", BtnVariant::Ghost).on_mouse_down(gpui::MouseButton::Left, cx.listener(
                             |this, _: &gpui::MouseDownEvent, _, cx| {
-                                this.open_text_window(cx);
+                                this.copy_log_to_clipboard(cx);
                                 cx.notify();
                             },
                         )),
@@ -2863,6 +3070,7 @@ impl Render for AppView {
                             .bg(rgb(BG))
                             .child(self.render_apps(cx)),
                     )
+                    .child(self.render_right_tasks(cx))
             )
             .child(self.render_footer(cx))
     }
@@ -2870,134 +3078,3 @@ impl Render for AppView {
 
 
 
-/// Plain-text save window: editable text (prefilled with the log),
-/// 保存 writes `scrcpy-gpui-text-<HHMMSS>.txt` next to config.json.
-struct TextSaveView {
-    text: String,
-    dir: PathBuf,
-    focus: FocusHandle,
-    saved_to: Option<String>,
-}
-
-impl TextSaveView {
-    fn new(text: String, dir: PathBuf, cx: &mut Context<Self>) -> Self {
-        Self {
-            text,
-            dir,
-            focus: cx.focus_handle(),
-            saved_to: None,
-        }
-    }
-
-    fn save(&mut self) {
-        let name = format!(
-            "scrcpy-gpui-text-{}.txt",
-            now_hms().replace(':', "")
-        );
-        let path = self.dir.join(name);
-        match std::fs::write(&path, &self.text) {
-            Ok(()) => self.saved_to = Some(format!("已保存：{}", path.display())),
-            Err(e) => self.saved_to = Some(format!("保存失败：{e}")),
-        }
-    }
-
-    fn on_key(&mut self, event: &KeyDownEvent) {
-        match event.keystroke.key.as_str() {
-            "backspace" => {
-                self.text.pop();
-            }
-            "enter" => self.text.push('\n'),
-            "tab" => self.text.push_str("    "),
-            _ => {
-                if let Some(ch) = &event.keystroke.key_char {
-                    if !event.keystroke.modifiers.control
-                        && !event.keystroke.modifiers.platform
-                    {
-                        self.text.push_str(ch);
-                    }
-                }
-            }
-        }
-        self.saved_to = None;
-    }
-}
-
-impl Render for TextSaveView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl gpui::IntoElement {
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
-            .text_size(px(13.))
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
-                this.on_key(event);
-                cx.notify();
-            }))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .px_3()
-                    .py_2()
-                    .border_b_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(TITLEBAR))
-                    .child(
-                        div()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("纯文本保存"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(rgb(FAINT))
-                            .child("可直接编辑；保存为 .txt 到 config.json 同目录"),
-                    )
-                    .child(div().flex_1())
-                    .child(
-                        base_btn("保存", BtnVariant::Primary).on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
-                                this.save();
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        base_btn("关闭", BtnVariant::Default).on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(|_, _: &gpui::MouseDownEvent, window, _| {
-                                window.remove_window();
-                            }),
-                        ),
-                    ),
-            )
-            .when_some(self.saved_to.clone(), |d, msg| {
-                d.child(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .text_size(px(12.))
-                        .text_color(rgb(0x8fd6ae))
-                        .truncate()
-                        .child(msg),
-                )
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .id("text-save-scroll")
-                    .overflow_y_scroll()
-                    .bg(rgb(LOG_BG))
-                    .px_3()
-                    .py_2()
-                    .text_size(px(12.5))
-                    .child(format!("{}▏", self.text)),
-            )
-    }
-}
