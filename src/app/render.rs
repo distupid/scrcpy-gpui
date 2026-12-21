@@ -48,6 +48,12 @@ impl AppView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(APP_TITLE),
                             )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                            )
                     )
                     .child(div().w(px(1.)).h(px(24.)).bg(rgb(BORDER)))
                     .child(
