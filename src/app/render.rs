@@ -48,23 +48,6 @@ impl AppView {
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(APP_TITLE),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap_1()
-                                    .ml_1()
-                                    .px_2()
-                                    .py_0()
-                                    .rounded_full()
-                                    .border_1()
-                                    .border_color(rgb(0x2c4a3a))
-                                    .bg(rgb(0x1c2b23))
-                                    .text_size(px(11.))
-                                    .text_color(rgb(0x8fd6ae))
-                                    .child(dot(GREEN, 7.))
-                                    .child(format!("{}个App运行中", self.app_list.apps.iter().filter(|a| self.app_is_running(&a.package)).count())),
-                            ),
                     )
                     .child(div().w(px(1.)).h(px(24.)).bg(rgb(BORDER)))
                     .child(
