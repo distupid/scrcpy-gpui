@@ -1029,6 +1029,21 @@ impl AppView {
         self.mark_dirty();
     }
 
+    /// Toggle an app's pinned state (📌 button at the cell's
+    /// top-right corner). Pinned apps sort ahead of running /
+    /// recent-use ordering; the list is persisted immediately to
+    /// the registry `ConfigJson` value (no file is created).
+    fn toggle_pinned_app(&mut self, package: &str) {
+        if self.cfg.pinned_apps.iter().any(|p| p == package) {
+            self.cfg.pinned_apps.retain(|p| p != package);
+            self.status = format!("已取消置顶 {package}");
+        } else {
+            self.cfg.pinned_apps.insert(0, package.to_string());
+            self.status = format!("已置顶 {package}");
+        }
+        self.save_config();
+    }
+
     /// True when the main-screen mirror for the designated device
     /// is running (drives the header button's synced state).
     fn main_mirror_running(&self) -> bool {
@@ -1377,14 +1392,6 @@ impl AppView {
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         self.status = "日志已复制到剪贴板".into();
         self.log(LogLevel::Ok, "日志纯文本已复制到剪贴板（未创建文件）".into());
-    }
-
-    fn stop_all(&mut self) {
-        let n = self.running_count();
-        self.procs.kill_all();
-        self.log(LogLevel::Warn, format!("已停止全部窗口（{n} 个进程）"));
-        self.status = "全部窗口已停止".into();
-        self.save_config();
     }
 
     // ---------- volume ----------
@@ -2262,14 +2269,6 @@ impl AppView {
                                 cx.notify();
                             },
                         )),
-                    )
-                    .child(
-                        base_btn("■ 全部停止", BtnVariant::Danger).on_mouse_down(gpui::MouseButton::Left, cx.listener(
-                            |this, _: &gpui::MouseDownEvent, _, cx| {
-                                this.stop_all();
-                                cx.notify();
-                            },
-                        )),
                     ),
             )
     }
@@ -2802,9 +2801,10 @@ impl AppView {
             })
             .cloned()
             .collect();
-        // Order: running first, then recent use (this tool's own
-        // launch record first, then device usagestats/recents),
-        // then name. Stable within equal ranks.
+        // Order: pinned first (most recently pinned first), then
+        // running, then recent use (this tool's own launch record
+        // first, then device usagestats/recents), then name.
+        // Stable within equal ranks.
         let mut filtered = filtered;
         let rank = |package: &str| -> usize {
             if let Some(i) = self.cfg.recent_apps.iter().position(|p| p == package) {
@@ -2815,9 +2815,20 @@ impl AppView {
                 usize::MAX
             }
         };
+        let pin_rank = |package: &str| -> usize {
+            self.cfg
+                .pinned_apps
+                .iter()
+                .position(|p| p == package)
+                .unwrap_or(usize::MAX)
+        };
         filtered.sort_by(|a, b| {
-            (!self.app_is_running(&a.package))
-                .cmp(&!self.app_is_running(&b.package))
+            pin_rank(&a.package)
+                .cmp(&pin_rank(&b.package))
+                .then(
+                    (!self.app_is_running(&a.package))
+                        .cmp(&!self.app_is_running(&b.package)),
+                )
                 .then(rank(&a.package).cmp(&rank(&b.package)))
                 .then(a.name.cmp(&b.name))
         });
@@ -2826,15 +2837,28 @@ impl AppView {
         // section container below uses px_3/pb_3, controls sit 12px
         // above the grid).
         // Responsive: fill the center column width exactly.
-        // Column count from available width (window - left 232 -
-        // right 300 - grid padding 24), min cell ~300px; each cell
-        // stretches so rows fill the width with uniform 12px gaps.
+        // Root cause of the old layout leaving a large blank strip:
+        // cells got a fixed pixel width computed from the estimated
+        // window width, but their min-content (status pill + memory
+        // badge, both nowrap / flex_shrink_0) was wider than that
+        // width, so flex_wrap wrapped early and the badges overflowed
+        // the card. Now the grid itself stretches cells:
+        // grid_cols(n) is repeat(n, minmax(0, 1fr)), so every row
+        // fills the container width exactly at any window size, and
+        // minmax(0, ...) lets cell content truncate instead of
+        // forcing the cell wider. The width estimate below only
+        // picks the column count (min cell ~300px), never a fixed
+        // cell width.
         let avail = (self.cfg.main_w - 232.0 - 300.0 - 24.0).max(280.0);
         let cols = (((avail + 12.0) / 312.0).floor() as usize).max(1);
-        let cell_w = (avail - (cols as f32 - 1.0) * 12.0) / cols as f32;
-        let mut grid = div().flex().flex_wrap().gap_3().mt_3();
+        let mut grid = div()
+            .w_full()
+            .grid()
+            .grid_cols(cols.min(u16::MAX as usize) as u16)
+            .gap_3()
+            .mt_3();
         if filtered.is_empty() {
-            grid = grid.child(
+            grid = div().w_full().mt_3().child(
                 div()
                     .w_full()
                     .py_6()
@@ -2844,7 +2868,7 @@ impl AppView {
             );
         }
         for app in filtered {
-            grid = grid.child(self.render_app_cell(cx, &app, cell_w));
+            grid = grid.child(self.render_app_cell(cx, &app));
         }
         section.child(div().px_3().pb_3().child(controls).child(grid))
     }
@@ -2853,15 +2877,22 @@ impl AppView {
     /// Single-click selects, double-click launches on a new virtual
     /// display (the four action buttons were removed; termination
     /// lives in the right-hand task list).
-    fn render_app_cell(&mut self, cx: &mut Context<Self>, app: &UserApp, cell_w: f32) -> Div {
+    fn render_app_cell(&mut self, cx: &mut Context<Self>, app: &UserApp) -> Div {
         let selected = self.selected_app.as_deref() == Some(app.package.as_str());
+        let pinned_app = self.cfg.pinned_apps.iter().any(|p| p == &app.package);
         let running = self.app_is_running(&app.package);
         let (status_label, status_bg, status_text, status_dot) =
             self.app_status(&app.package);
         let package = app.package.clone();
+        let pin_package = app.package.clone();
         div()
-            .w(px(cell_w))
-            .flex_shrink_0()
+            // No fixed width: the grid column (minmax(0, 1fr))
+            // stretches the card to fill its share of the container.
+            // min_w_0 + overflow_hidden keep long names / badges
+            // truncating inside the card at any width.
+            .relative()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap_2()
@@ -2920,6 +2951,8 @@ impl AppView {
                         div()
                             .flex_1()
                             .min_w_0()
+                            // Reserve the top-right corner for the pin button.
+                            .pr(px(28.))
                             .child(
                                 div()
                                     .flex()
@@ -2957,11 +2990,16 @@ impl AppView {
                                     .flex()
                                     .items_center()
                                     .gap_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .child(
                                         div()
                                             .flex()
                                             .items_center()
                                             .gap_1()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
                                             .min_h(px(20.))
                                             .px_2()
                                             .rounded_full()
@@ -2970,22 +3008,63 @@ impl AppView {
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(rgb(status_text))
                                             .child(dot(status_dot, 7.))
-                                            .child(status_label),
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .child(status_label),
+                                            ),
                                     )
                                     .when_some(
                                         running
                                             .then(|| self.app_memory_kb.get(&app.package).copied())
                                             .flatten(),
                                         |d, mem_kb| {
-                                            d.child(badge(
-                                                format!("内存 {}", fmt_kb(mem_kb)),
-                                                0x23272f,
-                                                MUTED,
-                                            ))
+                                            // Value + unit only (e.g. "256 MB"),
+                                            // no 「内存」label text.
+                                            d.child(badge(fmt_kb(mem_kb), 0x23272f, MUTED))
                                         },
                                     ),
                             ),
                     ),
+            )
+            // Pin toggle: small icon at the cell's top-right corner.
+            // Highlighted when pinned, faint otherwise. Clicking it
+            // must not select the cell or trigger double-click launch:
+            // stop_propagation keeps the cell's mouse-down handler
+            // from firing, and click_count > 1 is ignored so a
+            // double-click does not toggle twice.
+            .child(
+                div()
+                    .absolute()
+                    .top(px(4.))
+                    .right(px(4.))
+                    .w(px(24.))
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(rgb(if pinned_app { ACCENT } else { BORDER_SOFT }))
+                    .bg(rgb(if pinned_app { ACCENT } else { 0x23272f }))
+                    .text_size(px(11.))
+                    .text_color(rgb(if pinned_app { 0xffffff } else { FAINT }))
+                    .opacity(if pinned_app { 1.0 } else { 0.65 })
+                    .cursor_pointer()
+                    .hover(|s| s.opacity(1.0).border_color(rgb(ACCENT)))
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            if event.click_count == 1 {
+                                this.toggle_pinned_app(&pin_package);
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child("📌"),
             )
     }
 

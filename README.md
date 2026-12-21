@@ -23,9 +23,9 @@ scrcpy 也要从磁盘读 `scrcpy-server` 推送），运行时临时解压到
 
 | App.tsx 区域 | GPUI 组件 / 文件 |
 |---|---|
-| 顶栏：logo、标题、N个App运行中徽标、全局音量+锁定（可拖动滑杆）、启动/关闭主屏幕（状态同步切换）、修改默认参数（模态弹窗）、全部停止 | `src/app.rs::render_header`，分段式滑杆 `slider()` |
+| 顶栏：logo、标题、N个App运行中徽标、全局音量+锁定（可拖动滑杆）、启动/关闭主屏幕（状态同步切换）、修改默认参数（模态弹窗） | `src/app.rs::render_header`，分段式滑杆 `slider()` |
 | 左栏 232px：USB/WiFi 页签、设备卡、刷新、WiFi 连接/无线调试、设备信息（总内存/存储/size/density） | `render_left` / `render_usb_tab` / `render_wifi_tab` |
-| 中间：已安装的App（搜索、状态图例、放大条目卡片） | `render_apps` / `render_app_cell`，单击选中、双击新虚拟屏启动（无动作按钮），状态徽标+运行内存，运行中优先、最近使用排序，条目四周等距 |
+| 中间：已安装的App（搜索、状态图例、放大条目卡片） | `render_apps` / `render_app_cell`，单击选中、双击新虚拟屏启动（无动作按钮），状态徽标+内存数值（如 256 MB，无「内存」文字），右上角 📌 置顶按钮（置顶优先于运行中/最近使用，存注册表），条目响应式网格拉伸填满容器宽度、四周等距 |
 | 右栏 300px：当前启动App任务列表 | `render_right_tasks`，运行/排队窗口 + 外部启动的任务，单击选中/窗口置前、双击终止并从列表移除 |
 | 底部：日志/adb shell 两标签，向上折叠展开高度=窗口 1/3 + 状态栏（投屏窗口/编码器/音量统计）；adb shell 窗口可向指定设备发送命令并显示输出 | `render_footer`，日志行点击复制；日志区「复制日志」复制纯文本到剪贴板，不建文件 |
 | 无边框弹出窗口（原型模拟层） | 真实 scrcpy `--window-borderless` 原生窗口；位置/置顶由 `src/window_state.rs` Win32 跟踪 |
@@ -63,7 +63,7 @@ GPUI 无原生 range/text input：滑杆用 20 段定位 + 按住拖动跨段更
 - **无边框**：虚拟屏与主屏幕镜像都带 `--window-borderless`（去掉
   Windows 标题栏，`params.borderless` 在顶栏「修改默认参数」弹窗可改）。无标题栏
   操作：移动 Alt+左键拖动（scrcpy 原生）、缩放拖边缘、全屏 Alt+f、
-  关闭 Alt+Shift+q、右侧任务列表双击终止，或顶栏「全部停止」。
+  关闭 Alt+Shift+q、右侧任务列表双击终止。
 - **音量锁定**：WASAPI 按 PID 匹配音频会话
   （`IAudioSessionManager2` → `IAudioSessionControl2::GetProcessId` →
   `ISimpleAudioVolume::SetMasterVolume`，与系统音量合成器同一机制）。
@@ -148,11 +148,16 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
    屏幕 size（`wm size`）/density（`wm density`）。
 2. 搜索过滤，单击选中、双击在新虚拟屏启动（条目无动作按钮）。
    每条目显示状态徽标（未运行/主屏运行中/虚拟屏运行中·display N/
-   排队等待编码器/运行中·后台），运行中的排前面并显示占用内存
-   （RSS，约 3 秒刷新）；其余按最近使用排序（本程序启动记录优先，
-   其次设备 usagestats/recents，读不到时按名称）。条目响应式排列：
-   列数按中间栏宽度自适应、条目拉伸填满整行宽度、四周 12px 等距，
-   信息/状态徽标/内存不丢。
+   排队等待编码器/运行中·后台），运行中的显示内存数值徽标
+   （如「256 MB」，RSS 约 3 秒刷新，无「内存」文字）。
+   条目右上角 📌 小图标点击切换置顶/取消（已置顶高亮，点击不
+   触发选中/双击启动），置顶的排最前面（优先于运行中/最近使用），
+   置顶列表存注册表 `ConfigJson.pinned_apps` 持久化；其余运行中
+   优先、再按最近使用排序（本程序启动记录优先，其次设备
+   usagestats/recents，读不到时按名称）。条目响应式网格排列：
+   列数按中间栏宽度自适应（最小条目约 300px），网格列
+   `minmax(0, 1fr)` 拉伸填满容器宽度（不固定卡片宽度、无大片
+   空白），四周 12px 等距，名称/包名/状态徽标截断不穿透容器。
 3. 双击条目：新建虚拟屏幕启动 App，以默认参数（默认竖屏
    `--new-display=1080x1920/320`，弹出窗口高度 = Windows 屏幕高度、
    宽度按竖屏比例 + `--window-borderless`
@@ -327,3 +332,15 @@ workflow、无需 Android SDK；运行时 stdin 流式推手机
 移动、校验等待缩短；force-stop「重启到虚拟屏」默认禁用、仅
 用户在参数弹窗显式开启才作最后手段。
 `cargo check --target x86_64-pc-windows-msvc --tests` 零警告。
+
+第九轮（响应式排列修复 + 内存标注 + 删全部停止 + 置顶）：排列
+不对的根因是旧版按估算窗口宽度给条目固定像素宽，但状态徽标+
+内存徽标（nowrap/不收缩）的 min-content 比固定宽更宽，flex_wrap
+提前换行留大片空白、徽标穿透卡片。改真网格
+`grid_cols(n)` = `repeat(n, minmax(0, 1fr))`：估算宽度只决定列数，
+条目由网格拉伸填满容器，卡片 min_w_0 + overflow_hidden、状态
+徽标可截断、内存徽标只显示数值+单位（如「256 MB」）。删除顶栏
+「全部停止」按钮及 `stop_all` 死代码（退出清理仍杀全部子进程）。
+条目右上角加 📌 置顶小图标：点击切换置顶/取消（stop_propagation
+不触发选中/双击启动，双击不重复切换），已置顶高亮，置顶优先于
+运行中/最近使用排序，存注册表 `pinned_apps` 持久化。

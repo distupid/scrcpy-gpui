@@ -5,7 +5,7 @@
 //! Borderless scrcpy windows (`--window-borderless`) have no title bar:
 //! move with Alt+drag (scrcpy native), resize by dragging edges,
 //! fullscreen with Alt+f / double-click title area equivalents, close
-//! with Alt+Shift+q or 终止/全部停止. See README.
+//! with Alt+Shift+q or the task list's double-click 终止. See README.
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct WindowRect {

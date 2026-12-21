@@ -154,6 +154,10 @@ pub struct AppConfig {
     /// Packages this tool launched, most recent first. Fallback
     /// recent-use ordering when the device usage stats are unreadable.
     pub recent_apps: Vec<String>,
+    /// Pinned packages, most recently pinned first. Pinned apps sort
+    /// ahead of running / recent-use ordering in the app grid.
+    /// Persisted in the registry `ConfigJson` value (no file).
+    pub pinned_apps: Vec<String>,
     /// Allow the pin guard's destructive last resort (force-stop +
     /// relaunch on the virtual display) when every lossless
     /// pull-back mechanism is verified ineffective. Default off:
@@ -181,6 +185,7 @@ impl Default for AppConfig {
             encoder_bitrate_cap_mbps: 8,
             encoder_max_height: 1080,
             recent_apps: Vec::new(),
+            pinned_apps: Vec::new(),
             pin_force_restart: false,
         }
     }
