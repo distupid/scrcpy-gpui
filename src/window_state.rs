@@ -141,51 +141,78 @@ pub fn screen_height() -> i32 {
     1080
 }
 
-// ---------- mouse isolation guard (事件穿透防护) ----------
+// ---------- mouse isolation guard (hover/滚动穿透防护) ----------
 //
-// Problem: several borderless scrcpy windows (main mirror + virtual
-// displays) overlap on the desktop. A click meant for the main
-// screen can land on a virtual-display window (or vice versa) and
-// be forwarded as a touch into that display — e.g. hitting an
-// in-app back/close area and exiting the app. Windows routes the
-// click to the topmost window only, but the user cannot tell which
-// borderless window is on top, so the click effectively "passes
-// through" to the wrong display.
+// Semantics (user-specified): isolation is NOT blocking control.
+// Clicks are control and are never swallowed — a click on any
+// scrcpy window (main mirror or virtual display) is delivered
+// normally and Windows activation makes that window the current
+// page. What must not pass through is hover/scroll: mouse-move
+// hover and wheel over a scrcpy window that is NOT the foreground
+// page must not be forwarded into that display as hover-touch /
+// scroll (it would scroll or trigger hover UI in a background
+// app the user is not looking at). Hover/wheel therefore only
+// act on the current foreground page; to scroll another display,
+// click it first (click control is retained), then wheel.
 //
-// Fix: a WH_MOUSE_LL hook. A button/wheel event whose point is
-// over a scrcpy window that is NOT the foreground window is
-// swallowed and only brings that window to the foreground
-// (click-to-focus, like macOS). Once focused, clicks pass through
-// normally, so each virtual display only receives mouse input
-// while its own window is the active page. Limitation: this is
-// focus-based isolation, not per-display input routing inside
-// scrcpy; a click on the already-focused window is always
-// delivered to that window's display (which is the intent).
+// Dragging is control too: mouse-move with any button held is
+// never swallowed, so drags that cross window boundaries work.
+//
+// Why WH_MOUSE_LL and not WM_MOUSEACTIVATE / WM_NCHITTEST
+// (evaluated per review suggestion): those messages are delivered
+// to the *target window's own window procedure* — here that is
+// scrcpy's SDL window in another process. Intercepting them
+// would require subclassing that window cross-process (DLL
+// injection into scrcpy) or modifying scrcpy itself; neither is
+// acceptable for a manager tool. Their semantics also do not
+// match: MA_ACTIVATEANDEAT / MA_NOACTIVATEANDEAT eat the click
+// (exactly the control we must retain), and WM_NCHITTEST only
+// classifies hit-testing — it cannot selectively drop hover /
+// wheel while preserving clicks. SetWinEventHook can observe
+// activation changes but cannot veto message delivery. A
+// low-level mouse hook is the only supported user-mode way to
+// filter delivery to another process's window without injection,
+// so it is retained but narrowed to hover-move + wheel only:
+// buttons are untouched, the callback allocates nothing, has an
+// atomic fast path when no scrcpy window is running, and only
+// does WindowFromPoint for move/wheel while scrcpy runs.
 
 #[cfg(windows)]
 mod mouse_guard {
     use std::collections::HashSet;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::RwLock;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-        SetForegroundWindow, SetWindowsHookExW, TranslateMessage, DispatchMessageW,
-        UnhookWindowsHookEx, WindowFromPoint, MSLLHOOKSTRUCT, MSG, WH_MOUSE_LL,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL,
-        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+        CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowRect,
+        GetWindowThreadProcessId, SetWindowsHookExW, TranslateMessage,
+        DispatchMessageW, UnhookWindowsHookEx, WindowFromPoint,
+        MSLLHOOKSTRUCT, MSG, WH_MOUSE_LL, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
+        WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN,
+        WM_XBUTTONUP,
     };
 
-    static SCRCPY_PIDS: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+    static SCRCPY_PIDS: RwLock<Option<HashSet<u32>>> = RwLock::new(None);
+    static HAS_PIDS: AtomicBool = AtomicBool::new(false);
     static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
+    /// Buttons currently held (bitmask), tracked from the hook's
+    /// own button events so drags are exempt from hover filtering.
+    static BUTTONS_DOWN: AtomicU32 = AtomicU32::new(0);
+
+    const BTN_LEFT: u32 = 1;
+    const BTN_RIGHT: u32 = 2;
+    const BTN_MIDDLE: u32 = 4;
+    const BTN_X: u32 = 8;
 
     /// Update the set of scrcpy PIDs the guard protects and make
     /// sure the hook thread is running. Called from the UI tick.
     pub fn update_scrcpy_pids(pids: &[u32]) {
-        if let Ok(mut slot) = SCRCPY_PIDS.lock() {
+        if let Ok(mut slot) = SCRCPY_PIDS.write() {
             *slot = Some(pids.iter().copied().collect());
         }
+        HAS_PIDS.store(!pids.is_empty(), Ordering::Relaxed);
         if !pids.is_empty() && !HOOK_STARTED.swap(true, Ordering::SeqCst) {
             std::thread::spawn(hook_thread);
         }
@@ -216,47 +243,77 @@ mod mouse_guard {
         }
     }
 
+    fn is_scrcpy_hwnd(hwnd: HWND) -> bool {
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let mut pid: u32 = 0;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        }
+        pid != 0
+            && SCRCPY_PIDS
+                .read()
+                .ok()
+                .and_then(|slot| slot.as_ref().map(|set| set.contains(&pid)))
+                .unwrap_or(false)
+    }
+
     unsafe extern "system" fn mouse_proc(
         code: i32,
         wparam: WPARAM,
         lparam: LPARAM,
     ) -> LRESULT {
-        if code >= 0 {
+        if code >= 0 && HAS_PIDS.load(Ordering::Relaxed) {
             let msg = wparam.0 as u32;
-            let is_button_or_wheel = matches!(
-                msg,
-                WM_LBUTTONDOWN
-                    | WM_LBUTTONUP
-                    | WM_RBUTTONDOWN
-                    | WM_RBUTTONUP
-                    | WM_MBUTTONDOWN
-                    | WM_MBUTTONUP
-                    | WM_XBUTTONDOWN
-                    | WM_XBUTTONUP
-                    | WM_MOUSEWHEEL
-            );
-            if is_button_or_wheel {
+            // Track held buttons for the drag exemption. Button
+            // events themselves are control: never swallowed,
+            // never focus-eaten.
+            let button_bit = match msg {
+                WM_LBUTTONDOWN | WM_LBUTTONUP => Some((BTN_LEFT, msg == WM_LBUTTONDOWN)),
+                WM_RBUTTONDOWN | WM_RBUTTONUP => Some((BTN_RIGHT, msg == WM_RBUTTONDOWN)),
+                WM_MBUTTONDOWN | WM_MBUTTONUP => {
+                    Some((BTN_MIDDLE, msg == WM_MBUTTONDOWN))
+                }
+                WM_XBUTTONDOWN | WM_XBUTTONUP => Some((BTN_X, msg == WM_XBUTTONDOWN)),
+                _ => None,
+            };
+            if let Some((bit, down)) = button_bit {
+                if down {
+                    BUTTONS_DOWN.fetch_or(bit, Ordering::Relaxed);
+                } else {
+                    BUTTONS_DOWN.fetch_and(!bit, Ordering::Relaxed);
+                }
+            } else if msg == WM_MOUSEWHEEL
+                || msg == WM_MOUSEHWHEEL
+                || (msg == WM_MOUSEMOVE
+                    && BUTTONS_DOWN.load(Ordering::Relaxed) == 0)
+            {
+                // Hover-move (no button held) or wheel: only the
+                // current foreground page may receive it.
                 let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
                 let point: POINT = info.pt;
-                let hwnd = WindowFromPoint(point);
-                if !hwnd.is_invalid() {
-                    let mut pid: u32 = 0;
-                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                    let is_scrcpy = SCRCPY_PIDS
-                        .lock()
-                        .ok()
-                        .and_then(|slot| slot.as_ref().map(|set| set.contains(&pid)))
-                        .unwrap_or(false);
-                    if is_scrcpy {
-                        let foreground: HWND = GetForegroundWindow();
-                        if foreground != hwnd {
-                            // First click on a non-focused scrcpy
-                            // window: focus only, swallow the
-                            // event so it never reaches that
-                            // display as a touch.
-                            let _ = SetForegroundWindow(hwnd);
-                            return LRESULT(1);
-                        }
+                let foreground: HWND = GetForegroundWindow();
+                // Fast path: point inside the foreground scrcpy
+                // window -> it is the current page, pass through.
+                let over_foreground = is_scrcpy_hwnd(foreground) && {
+                    let mut rect = windows::Win32::Foundation::RECT::default();
+                    GetWindowRect(foreground, &mut rect).is_ok()
+                        && point.x >= rect.left
+                        && point.x < rect.right
+                        && point.y >= rect.top
+                        && point.y < rect.bottom
+                };
+                if !over_foreground {
+                    let hwnd = WindowFromPoint(point);
+                    if hwnd != foreground && is_scrcpy_hwnd(hwnd) {
+                        // Hover/scroll over a non-foreground
+                        // scrcpy window: swallow so it is not
+                        // forwarded as hover-touch/scroll into
+                        // that display. Do not steal focus —
+                        // switching pages is a click's job, and
+                        // clicks are retained above.
+                        return LRESULT(1);
                     }
                 }
             }

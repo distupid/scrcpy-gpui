@@ -23,7 +23,7 @@ scrcpy 也要从磁盘读 `scrcpy-server` 推送），运行时临时解压到
 
 | App.tsx 区域 | GPUI 组件 / 文件 |
 |---|---|
-| 顶栏：logo、标题、N个App运行中徽标、全局音量+锁定（可拖动滑杆）、启动/关闭主屏幕（状态同步切换）、修改默认参数（模态弹窗） | `src/app.rs::render_header`，分段式滑杆 `slider()` |
+| 顶栏：logo、标题、N个App运行中徽标、全局音量+锁定（可拖动滑杆）、启动/关闭主屏幕（状态同步切换）、修改默认参数（模态弹窗） | `src/app/render.rs::render_header`，分段式滑杆 `slider()` |
 | 左栏 232px：USB/WiFi 页签、设备卡、刷新、WiFi 连接/无线调试、设备信息（总内存/存储/size/density） | `render_left` / `render_usb_tab` / `render_wifi_tab` |
 | 中间：已安装的App（搜索、状态图例、放大条目卡片） | `render_apps` / `render_app_cell`，单击选中、双击新虚拟屏启动（无动作按钮），状态徽标+内存数值（如 256 MB，无「内存」文字），右上角 📌 置顶按钮（置顶优先于运行中/最近使用，存注册表），条目响应式网格拉伸填满容器宽度、四周等距 |
 | 右栏 300px：当前启动App任务列表 | `render_right_tasks`，运行/排队窗口 + 外部启动的任务，单击选中/窗口置前、双击终止并从列表移除 |
@@ -35,12 +35,21 @@ GPUI 无原生 range/text input：滑杆用 20 段定位 + 按住拖动跨段更
 
 ## 2. 方案简述与完整项目
 
-- **GPUI 还原布局**：单个 `AppView` Entity，`div` flex 两栏（232 / flex-1），各栏独立滚动；状态集中在 AppView，后台线程
+- **GPUI 还原布局**：单个 `AppView` Entity，`div` flex 两栏（232 / flex-1），各栏独立滚动；AppView 由分组子状态组合
+  （设备连接 / App 列表 / 虚拟屏固定 / UI，见 `src/app/state.rs`），
+  行为在 `src/app/logic.rs`、绘制在 `src/app/render.rs`/`controls.rs`、
+  纯数据视图模型在 `src/app/view_model.rs`（可单测）。后台线程
   （adb/scrcpy 命令、图标提取）经 mpsc 回报，500ms tick 刷新进程状态、
-  窗口矩形与锁定音量。GPUI 锁定 Zed 仓库 git rev
-  `ea378e1a69fad0984c8507b5dfa1f3e126348d6c`（2026-12-20 以
-  `git ls-remote` 核实为当时 HEAD），入口用新版
-  `gpui_platform::application()`（旧 `Application::new()` 已被上游移除）。
+  窗口矩形与锁定音量。GPUI 已从 zed monorepo 拆到独立仓库
+  `zed-industries/gpui`，锁定 rev
+  `ae352876787d0f3ec39592b7ba8fc6186eb4700e`（zed workspace 锁定的版本），
+  入口用 `gpui_platform::application()`。**编译验证现状**：GitHub
+  Actions（windows-latest，MSVC）持续构建验证，每轮推送自动
+  `cargo build --release --target x86_64-pc-windows-msvc` 并上传
+  artifact，已多轮构建成功且 exe 经实机迭代验证（投屏/虚拟屏/
+  跳转守护/音量/图标等按实测反馈逐轮修复）；本地开发另有
+  `cargo check --target x86_64-pc-windows-msvc --tests` 交叉检查
+  与宿主机单元测试。
 - **单文件内嵌**：`build.rs` 把 `assets/` 全部文件以 `include_bytes!`
   生成静态表，运行时临时解压到 `%TEMP%\ScrcpyGpuiManager-<pid>\`
   并在退出时删除（见上单文件约束）。assets 为空时构建仍成功且不创建
@@ -88,7 +97,12 @@ GPUI 无原生 range/text input：滑杆用 20 段定位 + 按住拖动跨段更
 Cargo.toml                  依赖与 release profile（opt3/lto/codegen1/strip/abort）
 build.rs                    assets/ 内嵌生成
 src/main.rs                 入口：单实例、运行时解压、GPUI 窗口、退出清理
-src/app.rs                  全部 GPUI UI 与状态机（对照原型布局）
+src/app.rs                  AppView 根（子状态组合）+ 配色常量
+src/app/state.rs            分组子状态（设备/App列表/固定守护/UI）+ 事件类型
+src/app/logic.rs            行为：设备/App 动作、编码器锁、守护、tick/事件
+src/app/render.rs           绘制：顶栏/左栏/App 网格/任务列表/参数弹窗/底部
+src/app/controls.rs         小控件：按钮/徽标/滑杆/文本输入
+src/app/view_model.rs       纯数据视图模型（任务条目/参数行，含单元测试）
 src/config.rs               配置类型与注册表存取（不建文件）
 src/device.rs               adb 设备/WiFi/无线调试、中文错误解释
 src/apps.rs                 用户 App 列表、名称、dex 图标+APK 回退、最近使用排序
@@ -103,19 +117,18 @@ docs/ui-prototype/App.tsx   原型存档（规格，不进 exe）
 docs/ui-prototype/index.css 原型存档（规格，不进 exe）
 assets/                     官方 scrcpy/adb 二进制（见 assets/README.md）
 scripts/fetch-assets.ps1    官方下载 + SHA256 校验 + 放入 assets/
-.github/workflows/build.yml GitHub Actions 构建并上传单文件 exe
+.github/workflows/rust.yml  GitHub Actions 构建并上传单文件 exe
 ```
 
 ### GitHub Actions
 
-`.github/workflows/build.yml`：windows-latest → 安装 stable Rust MSVC →
+`.github/workflows/rust.yml`：windows-latest → 安装 stable Rust MSVC →
 rust-cache 缓存 → `scripts/fetch-assets.ps1` 下载官方 scrcpy 并校验
 SHA256（二进制不提交 git，`.gitignore` 已排除）→
 `cargo build --release --target x86_64-pc-windows-msvc` →
 上传 `scrcpy-gpui.exe` artifact。本地构建同理：先跑
 `pwsh scripts/fetch-assets.ps1`（或直接用仓库里已放好的 assets/），
-再 `cargo build --release`。首次构建成功后建议提交 `Cargo.lock`
-并在 workflow 加 `--locked`。
+再 `cargo build --release`。`Cargo.lock` 已提交，依赖版本固定。
 
 ### 内嵌二进制来源
 
@@ -209,23 +222,39 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
   android.intent.category.LAUNCHER 1`（指定 display 的 monkey 在
   部分 ROM 上不生效，故虚拟屏不做此降级）。
 - **GPUI 版本漂移**：GPUI pre-1.0 且 API 变动频繁；本项目锁定上述
-  git rev，但**未在 Windows 上实际编译验证**（开发环境为 Linux，
-  无 Windows 工具链）。首次在 Windows/CI 构建若报 GPUI API 错误，
-  优先核对 `src/app.rs`/`src/main.rs` 与该 rev 的 examples，
-  或把 rev 换成你验证过的提交（gpui 与 gpui_platform 必须同 rev）。
-- **图标**：dex 路线拿系统渲染图标，覆盖自适应/主题图标；
-  dex 失败时回退逐个流式拉 APK 提取（较慢，后台进行）。
-  两条路线都拿不到的显示首字母占位。dex 运行时行为需实机验证。
+  git rev，GitHub Actions 每轮推送在 windows-latest 上实际
+  编译验证并产出 exe，实机已多轮迭代（见上「编译验证现状」）。
+  升级 rev 时 gpui 与 gpui_platform 必须同 rev，并先核对
+  `src/app/`、`src/main.rs` 与新 rev 的 API/examples，CI 构建
+  通过后再发布。
+- **图标**：dex 路线拿系统渲染图标（`PackageManager`
+  系统合成结果，192×192 PNG），覆盖自适应/主题图标；
+  dex 失败时回退逐个流式拉 APK 提取（较慢，后台进行），
+  两条路线都拿不到的显示首字母占位。**dex 风险**：往手机
+  `/data/local/tmp` 推自定义 dex 再用 `app_process` 执行，
+  部分设备的安全软件/企业 MDM 策略可能把这种行为当可疑动作
+  拦截或报毒（即使用完即删）。因此 APK 提取兜底路径保证
+  可用、不依赖 dex 成功；dex 被拦截时日志会写明推送/执行
+  失败原因并自动走兜底，只是图标获取变慢。
 - **音量**：WASAPI 会话在 scrcpy 实际出声后才出现，锁定同步靠
   tick 重试，刚启动的几秒内可能短暂不同步；`--no-audio` 的窗口
   无会话可调。日志会写「音量已应用到 N 个音频会话」或未找到
   会话时当前有会话的 PID 列表，便于定位。
-- **鼠标事件隔离**：多个无边框 scrcpy 窗口重叠时，点击可能落到
-  非预期的虚拟屏窗口并作为触摸传导导致 App 退出。程序装
-  WH_MOUSE_LL 低级鼠标钩子：点在非前台 scrcpy 窗口上的首击只
-  聚焦该窗口、吞掉点击/滚轮不下发；窗口已是前台后点击正常
-  通过。每个虚拟屏只在自己窗口为当前页面时接受鼠标输入。
-  局限：这是焦点级隔离，不是 scrcpy 内部按 display 路由输入。
+- **鼠标 hover/滚动隔离**：隔离不是屏蔽控制，是屏蔽
+  hover/滚动穿透。**点击控制正常保留**：点任何 scrcpy 窗口
+  （主屏/虚拟屏）点击都正常下发为触摸，Windows 激活使该
+  窗口成为当前页面；拖动（按住按钮移动）同样不拦截。
+  **hover 移动与滚轮只作用于当前前台页面**：非前台 scrcpy
+  窗口上的 hover/滚轮不下发为触摸/滚动（不抢焦点，想滚动
+  某块屏先点击它成为当前页面）。实现为 WH_MOUSE_LL 低级
+  鼠标钩子且只过滤 hover-move+wheel、按钮不碰、无 scrcpy
+  运行时原子快速路径。评估过 WM_MOUSEACTIVATE/WM_NCHITTEST：
+  这类消息发给 scrcpy 自己的窗口过程（另一进程），拦截需
+  跨进程子类化（DLL 注入）或改 scrcpy，且 MA_*ACTIVATEANDEAT
+  会吃掉点击、与保留控制的语义相反，WM_NCHITTEST 也无法
+  选择性丢 hover/滚轮保留点击，故不采用（详见
+  `src/window_state.rs` 注释）。局限：焦点级隔离，不是
+  scrcpy 内部按 display 路由输入。
 - **窗口跟踪**：按 PID 匹配 scrcpy 窗口（同 PID 多窗口取最大者），
   标题仅作回退；最小化窗口的矩形可能不准，恢复位置以最后一次
   正常矩形为准。
@@ -270,7 +299,11 @@ display 0。Android 没有给 shell「把任务锁死在某块屏」的 API，�
    却把已有任务在主屏重新置前，旧版不校验、日志误报「已拉回」
    而 App 还在主屏（另一主因）。每次跳转与拉回结果都写日志；
    校验失败约 5 秒后重试，不刷屏。虚拟屏 id 消失（scrcpy 重建）
-   且 App 在其他虚拟屏时守护自动重新绑定。
+   且 App 在其他虚拟屏时守护自动重新绑定。若连续 5 次守护
+   轮询都未能在 dumpsys 中识别到该 App 的任务（ROM 格式
+   漂移/adb 失败/App 已在虚拟屏内退出），日志明确提示并
+   建议关闭该虚拟屏后手动重启，不静默重试；恢复识别时
+   日志报恢复。
 4. **局限（实话）**：这是应用层守护，不是系统硬锁。App 若显式以
    NEW_TASK 且不带 launch display 拉起新 Activity，或 ROM 在焦点
    变化时搬任务，可能在主屏闪现一个守护周期（约 0.5 秒 + dumpsys
@@ -344,3 +377,18 @@ workflow、无需 Android SDK；运行时 stdin 流式推手机
 条目右上角加 📌 置顶小图标：点击切换置顶/取消（stop_propagation
 不触发选中/双击启动，双击不重复切换），已置顶高亮，置顶优先于
 运行中/最近使用排序，存注册表 `pinned_apps` 持久化。
+
+第十轮（优等生评审落地）：README 更新编译验证现状（Actions
+持续构建+实机迭代，删除「未在 Windows 编译」过时说法）与
+dex 安全软件/MDM 拦截风险、APK 兜底保证；AppView 30+ 字段
+拆分组子状态（设备/App 列表/固定守护/UI），app.rs 拆为
+`src/app/{state,logic,controls,render,view_model}.rs`；
+`render_right_tasks`/`render_params_popup` 先算纯数据
+`Vec<Entry>` 视图模型再绘制，状态计算补单元测试（全仓
+17 个测试）；dumpsys 连续 5 次识别失败日志明确提示+
+建议手动重启虚拟屏；鼠标隔离语义修正为屏蔽 hover/滚动
+穿透（点击/拖动控制保留不吞，hover/滚轮只给前台页面），
+并评估 WM_MOUSEACTIVATE/WM_NCHITTEST 后保留 WH_MOUSE_LL
+（跨进程窗口过程无法拦截、吃点击语义相反，理由见
+`src/window_state.rs`）。
+`cargo check --target x86_64-pc-windows-msvc --tests` 零警告。
