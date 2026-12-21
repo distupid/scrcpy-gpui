@@ -65,6 +65,7 @@ enum Field {
     ParamBitrate,
     ParamAudioBitrate,
     ParamTitle,
+    ShellCmd,
 }
 
 /// Draft state for the 「修改默认参数」 popup: numeric fields are
@@ -99,6 +100,8 @@ enum UiEvent {
     Wireless(Result<(String, Vec<String>), String>),
     Apps(Result<(Vec<UserApp>, Vec<String>), String>, String, Vec<String>),
     Icons(Vec<(String, Arc<Image>)>, Vec<String>),
+    ShellOutput(String),
+    VolumeLog(String),
 }
 
 fn now_hms() -> String {
@@ -172,7 +175,7 @@ pub struct AppView {
     /// Session-only in-memory icon cache: "serial|package" -> icon.
     /// Icons are never written to disk (single-file constraint).
     icon_cache: HashMap<String, Arc<Image>>,
-    /// Left-column device facts (RAM/storage/clipboard).
+    /// Left-column device facts (RAM/storage/size/density).
     device_info: Option<DeviceInfo>,
     device_info_for: Option<String>,
     fetching_device_info: bool,
@@ -183,6 +186,12 @@ pub struct AppView {
     recent_order: Vec<String>,
     /// 「修改默认参数」 popup draft, None when closed.
     params_draft: Option<ParamsDraft>,
+    /// Bottom adb-shell window: command input + output lines.
+    shell_cmd: String,
+    shell_output: Vec<String>,
+    shell_expanded: bool,
+    /// Last volume-worker message shown (dedupe 5s lock retries).
+    last_vol_msg: String,
 }
 
 impl AppView {
@@ -215,6 +224,7 @@ impl AppView {
         // 60ms, keep only the latest value per PID, then apply all
         // with a single WASAPI session enumeration off the UI thread.
         let (vol_tx, vol_rx) = channel::<(u32, u8)>();
+        let vol_log_tx = tx.clone();
         std::thread::spawn(move || {
             while let Ok(first) = vol_rx.recv() {
                 let mut latest: HashMap<u32, u8> = HashMap::new();
@@ -233,7 +243,18 @@ impl AppView {
                     }
                 }
                 let targets: Vec<(u32, u8)> = latest.into_iter().collect();
-                let _ = volume::set_process_volumes(&targets);
+                // Report result for the UI log (deduped there):
+                // discarding it hid every lock failure.
+                match volume::set_process_volumes(&targets) {
+                    Ok(n) => {
+                        let _ = vol_log_tx.send(UiEvent::VolumeLog(format!(
+                            "音量已应用到 {n} 个音频会话"
+                        )));
+                    }
+                    Err(e) => {
+                        let _ = vol_log_tx.send(UiEvent::VolumeLog(e));
+                    }
+                }
             }
         });
         let (proc_log_tx, proc_log_rx) = channel();
@@ -277,6 +298,10 @@ impl AppView {
             app_memory_kb: HashMap::new(),
             recent_order: Vec::new(),
             params_draft: None,
+            shell_cmd: String::new(),
+            shell_output: Vec::new(),
+            shell_expanded: false,
+            last_vol_msg: String::new(),
         };
         for line in startup_logs {
             view.log(LogLevel::Warn, line);
@@ -394,7 +419,6 @@ impl AppView {
             return;
         }
         self.refreshing = true;
-        self.log(LogLevel::Cmd, "$ adb devices -l".into());
         let adb = Adb::new(self.runtime.adb.clone());
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -1005,10 +1029,23 @@ impl AppView {
         self.mark_dirty();
     }
 
-    /// 顶栏「启动主屏幕」: main-screen mirror (borderless, global
-    /// params). Reuses the existing main card for the designated
-    /// device; if it is already running, bring its window to front
-    /// instead of starting a second encoder session.
+    /// True when the main-screen mirror for the designated device
+    /// is running (drives the header button's synced state).
+    fn main_mirror_running(&self) -> bool {
+        let Some(serial) = self.designated_serial() else {
+            return false;
+        };
+        self.cfg.cards.iter().any(|c| {
+            c.kind == CardKind::Main
+                && c.serial == serial
+                && self.procs.pid_of(c.id).is_some()
+        })
+    }
+
+    /// 顶栏主屏幕按钮（状态同步切换）: not running -> start the
+    /// main-screen mirror (borderless, global params); running ->
+    /// stop it, releasing its encoder slot. Button label/style in
+    /// render_header follow `main_mirror_running()` every tick.
     fn launch_main_screen(&mut self) {
         let Some(serial) = self.designated_serial() else {
             self.log(LogLevel::Warn, "请先在左侧指定一台设备。".into());
@@ -1021,9 +1058,14 @@ impl AppView {
             .find(|c| c.kind == CardKind::Main && c.serial == serial)
             .cloned()
         {
-            if let Some(pid) = self.procs.pid_of(card.id) {
-                window_state::bring_to_front(Some(pid), &card.title);
-                self.status = "主屏幕镜像已在运行，已置前".into();
+            if self.procs.pid_of(card.id).is_some() {
+                self.stop_card(card.id);
+                self.log(
+                    LogLevel::Info,
+                    "主屏幕镜像已关闭，编码器已释放".into(),
+                );
+                self.status = "主屏幕镜像已关闭".into();
+                self.promote_encoder_queue();
                 return;
             }
             // Refresh params from the global defaults before start.
@@ -1298,6 +1340,31 @@ impl AppView {
         }
     }
 
+    /// Send the typed command to the designated device via
+    /// `adb shell <cmd>`; output lands in the shell window.
+    fn send_shell_cmd(&mut self) {
+        let cmd = self.shell_cmd.trim().to_string();
+        if cmd.is_empty() {
+            return;
+        }
+        self.shell_output.push(format!("$ adb shell {cmd}"));
+        self.shell_cmd.clear();
+        let Some(serial) = self.designated_serial() else {
+            self.shell_output
+                .push("未指定设备：请先在左侧指定一台设备。".into());
+            return;
+        };
+        let adb = Adb::new(self.runtime.adb.clone());
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let text = match adb.shell_command(&serial, &cmd) {
+                Ok(out) => out,
+                Err(e) => e,
+            };
+            let _ = tx.send(UiEvent::ShellOutput(text));
+        });
+    }
+
     /// 复制日志到剪贴板 (plain text). No file is created; the user
     /// pastes it wherever they want (single-file constraint).
     fn copy_log_to_clipboard(&mut self, cx: &mut Context<Self>) {
@@ -1439,6 +1506,16 @@ impl AppView {
             }
         }
         self.promote_encoder_queue();
+        // Mouse isolation: non-focused scrcpy windows swallow the
+        // first click (focus only) so clicks never pass through to
+        // the wrong display.
+        let scrcpy_pids: Vec<u32> = self
+            .procs
+            .running_ids()
+            .into_iter()
+            .filter_map(|id| self.procs.pid_of(id))
+            .collect();
+        window_state::update_scrcpy_pids(&scrcpy_pids);
         // Track scrcpy window rects (position memory) every tick.
         let mut rects: HashMap<u64, window_state::WindowRect> = HashMap::new();
         for card in &self.cfg.cards {
@@ -1683,6 +1760,26 @@ impl AppView {
                 // Refresh status badges promptly after an action.
                 self.refresh_running_apps();
             }
+            UiEvent::ShellOutput(text) => {
+                for line in text.lines() {
+                    self.shell_output.push(line.to_string());
+                }
+                if self.shell_output.len() > 200 {
+                    let excess = self.shell_output.len() - 200;
+                    self.shell_output.drain(..excess);
+                }
+            }
+            UiEvent::VolumeLog(msg) => {
+                if msg != self.last_vol_msg {
+                    let level = if msg.starts_with("音量已应用") {
+                        LogLevel::Ok
+                    } else {
+                        LogLevel::Warn
+                    };
+                    self.log(level, msg.clone());
+                    self.last_vol_msg = msg;
+                }
+            }
             UiEvent::DisplayPinned(card_id, display_id) => {
                 if self.procs.pid_of(card_id).is_some() {
                     self.pinned_displays.insert(card_id, display_id);
@@ -1747,13 +1844,22 @@ impl AppView {
                 Some(d) => &mut d.title,
                 None => return,
             },
+            Field::ShellCmd => &mut self.shell_cmd,
         };
         match key {
             "backspace" => {
                 buf.pop();
             }
-            "escape" | "enter" => {
+            "escape" => {
                 self.focused_field = None;
+                return;
+            }
+            "enter" => {
+                if field == Field::ShellCmd {
+                    self.send_shell_cmd();
+                } else {
+                    self.focused_field = None;
+                }
                 return;
             }
             _ => {
@@ -2128,14 +2234,27 @@ impl AppView {
                             ),
                     )
                     .child(div().flex_1())
-                    .child(
-                        base_btn("▶ 启动主屏幕", BtnVariant::Primary).on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                    .child({
+                        let main_running = self.main_mirror_running();
+                        base_btn(
+                            if main_running {
+                                "■ 关闭主屏幕 · 运行中"
+                            } else {
+                                "▶ 启动主屏幕"
+                            },
+                            if main_running {
+                                BtnVariant::Danger
+                            } else {
+                                BtnVariant::Primary
+                            },
+                        )
+                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(
                             |this, _: &gpui::MouseDownEvent, _, cx| {
                                 this.launch_main_screen();
                                 cx.notify();
                             },
-                        )),
-                    )
+                        ))
+                    })
                     .child(
                         base_btn("⚙ 修改默认参数", BtnVariant::Default).on_mouse_down(gpui::MouseButton::Left, cx.listener(
                             |this, _: &gpui::MouseDownEvent, _, cx| {
@@ -2206,7 +2325,7 @@ impl AppView {
         } else {
             col = col.child(self.render_usb_tab(cx));
         }
-        // Device facts box (总内存 / 存储 / 剪切板). The old
+        // Device facts box (总内存 / 存储 / size / density). The old
         // 「当前指定设备」 box was removed; the designated device is
         // the highlighted card above, fetching apps lives in the
         // center header.
@@ -2252,8 +2371,15 @@ impl AppView {
             (Some(total), None) => fmt_kb(total),
             _ => "读取中…".into(),
         };
-        let clipboard_text = info.clipboard.clone();
-        let mut box_ = div()
+        let size = info
+            .display_size
+            .clone()
+            .unwrap_or_else(|| "读取中…".into());
+        let density = info
+            .density_dpi
+            .map(|d| format!("{d} dpi"))
+            .unwrap_or_else(|| "读取中…".into());
+        let box_ = div()
             .mx_3()
             .mb_3()
             .rounded_md()
@@ -2290,49 +2416,8 @@ impl AppView {
             )
             .child(row("总内存", mem))
             .child(row("存储", storage))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(rgb(MUTED))
-                    .child("剪切板内容"),
-            );
-        box_ = match clipboard_text {
-            Some(text) => {
-                let shown: String = text.chars().take(200).collect();
-                box_.child(
-                    div()
-                        .rounded_md()
-                        .bg(rgb(INSET))
-                        .px_2()
-                        .py_1()
-                        .text_size(px(11.5))
-                        .truncate()
-                        .cursor_pointer()
-                        .hover(|st| st.bg(rgb(PANEL2)))
-                        .on_mouse_down(
-                            gpui::MouseButton::Left,
-                            cx.listener(move |this, _: &gpui::MouseDownEvent, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                    text.clone(),
-                                ));
-                                this.status = "手机剪切板内容已复制到电脑剪贴板".into();
-                                cx.notify();
-                            }),
-                        )
-                        .child(shown),
-                )
-            }
-            None => box_.child(
-                div()
-                    .text_size(px(11.))
-                    .text_color(rgb(FAINT))
-                    .child(if info.clipboard_note.is_empty() {
-                        "读取中…".to_string()
-                    } else {
-                        info.clipboard_note.clone()
-                    }),
-            ),
-        };
+            .child(row("屏幕 size", size))
+            .child(row("density", density));
         box_
     }
 
@@ -2473,13 +2558,6 @@ impl AppView {
                 this.refresh_devices();
                 cx.notify();
             })),
-        )
-        .child(
-            div()
-                .mt_2()
-                .text_size(px(10.5))
-                .text_color(rgb(FAINT))
-                .child("$ adb devices -l"),
         )
     }
 
@@ -2747,6 +2825,13 @@ impl AppView {
         // entries and the same 12px inset around the grid (the
         // section container below uses px_3/pb_3, controls sit 12px
         // above the grid).
+        // Responsive: fill the center column width exactly.
+        // Column count from available width (window - left 232 -
+        // right 300 - grid padding 24), min cell ~300px; each cell
+        // stretches so rows fill the width with uniform 12px gaps.
+        let avail = (self.cfg.main_w - 232.0 - 300.0 - 24.0).max(280.0);
+        let cols = (((avail + 12.0) / 312.0).floor() as usize).max(1);
+        let cell_w = (avail - (cols as f32 - 1.0) * 12.0) / cols as f32;
         let mut grid = div().flex().flex_wrap().gap_3().mt_3();
         if filtered.is_empty() {
             grid = grid.child(
@@ -2759,7 +2844,7 @@ impl AppView {
             );
         }
         for app in filtered {
-            grid = grid.child(self.render_app_cell(cx, &app));
+            grid = grid.child(self.render_app_cell(cx, &app, cell_w));
         }
         section.child(div().px_3().pb_3().child(controls).child(grid))
     }
@@ -2768,14 +2853,15 @@ impl AppView {
     /// Single-click selects, double-click launches on a new virtual
     /// display (the four action buttons were removed; termination
     /// lives in the right-hand task list).
-    fn render_app_cell(&mut self, cx: &mut Context<Self>, app: &UserApp) -> Div {
+    fn render_app_cell(&mut self, cx: &mut Context<Self>, app: &UserApp, cell_w: f32) -> Div {
         let selected = self.selected_app.as_deref() == Some(app.package.as_str());
         let running = self.app_is_running(&app.package);
         let (status_label, status_bg, status_text, status_dot) =
             self.app_status(&app.package);
         let package = app.package.clone();
         div()
-            .w(px(328.))
+            .w(px(cell_w))
+            .flex_shrink_0()
             .flex()
             .flex_col()
             .gap_2()
@@ -3281,6 +3367,7 @@ impl AppView {
         };
 
         let panel = div()
+            .occlude()
             .w(px(520.))
             .max_h(px(720.))
             .id("params-popup-scroll")
@@ -3445,15 +3532,25 @@ impl AppView {
                         }),
                     )),
             );
+        // Modal: occlude() blocks mouse events from reaching the
+        // UI below (click-through bug: overlay had no hit
+        // blocking, so clicks landed on app cells/buttons behind).
         div()
             .absolute()
             .top_0()
             .left_0()
             .size_full()
+            .occlude()
             .flex()
             .items_center()
             .justify_center()
             .bg(gpui::rgba(0x00000099))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|_, _: &gpui::MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                }),
+            )
             .child(panel)
     }
 
@@ -3478,7 +3575,17 @@ impl AppView {
                     .child(self.render_log_tab(cx)),
             );
         }
+        if self.shell_expanded {
+            footer = footer.child(
+                div()
+                    .h(px(drawer_h))
+                    .border_b_1()
+                    .border_color(rgb(BORDER_SOFT))
+                    .child(self.render_shell_tab(cx)),
+            );
+        }
         let active = self.log_expanded;
+        let shell_active = self.shell_expanded;
         footer.child(
             div()
                 .flex()
@@ -3511,10 +3618,43 @@ impl AppView {
                         .hover(|s| s.bg(rgb(PANEL2)).text_color(rgb(TEXT)))
                         .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
                             this.log_expanded = !this.log_expanded;
+                            if this.log_expanded {
+                                this.shell_expanded = false;
+                            }
                             cx.notify();
                         }))
                         .child(format!("日志 ({})", self.logs.len()))
                         .child(if active { "▾" } else { "▴" }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_1()
+                        .min_h(px(30.))
+                        .px_3()
+                        .rounded_t(px(8.))
+                        .border_1()
+                        .border_color(rgb(if shell_active { BORDER } else { BORDER_SOFT }))
+                        .bg(rgb(if shell_active { LOG_BG } else { PANEL3 }))
+                        .text_size(px(12.5))
+                        .font_weight(if shell_active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::NORMAL
+                        })
+                        .text_color(rgb(if shell_active { TEXT } else { MUTED }))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(PANEL2)).text_color(rgb(TEXT)))
+                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                            this.shell_expanded = !this.shell_expanded;
+                            if this.shell_expanded {
+                                this.log_expanded = false;
+                            }
+                            cx.notify();
+                        }))
+                        .child("adb shell")
+                        .child(if shell_active { "▾" } else { "▴" }),
                 )
                 .child(
                     div()
@@ -3567,6 +3707,90 @@ impl AppView {
                     )))
                 }),
         )
+    }
+
+    /// Bottom adb-shell window: type a command, Enter/发送 runs
+    /// `adb -s <designated> shell <cmd>`, output shown above.
+    fn render_shell_tab(&mut self, cx: &mut Context<Self>) -> Div {
+        let cmd = self.shell_cmd.clone();
+        let mut output = div()
+            .flex_1()
+            .min_h_0()
+            .id("shell-scroll")
+            .overflow_y_scroll()
+            .px_3()
+            .py_2()
+            .flex()
+            .flex_col();
+        if self.shell_output.is_empty() {
+            output = output.child(
+                div()
+                    .py_4()
+                    .text_size(px(12.5))
+                    .text_color(rgb(FAINT))
+                    .child(format!(
+                        "向指定设备（{}）发送 adb shell 命令，如 wm size / dumpsys activity activities / pm list packages -3",
+                        self.designated_name()
+                    )),
+            );
+        }
+        for line in self.shell_output.clone() {
+            let is_cmd = line.starts_with("$ adb shell");
+            output = output.child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(rgb(if is_cmd { 0xa9c6ea } else { MUTED }))
+                    .child(if line.is_empty() { " ".to_string() } else { line }),
+            );
+        }
+        div()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(LOG_BG))
+            .child(output)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(rgb(BORDER_SOFT))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(rgb(FAINT))
+                            .child("adb shell"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .child(self.text_input(
+                                cx,
+                                Field::ShellCmd,
+                                &cmd,
+                                "输入命令后回车，如 wm size",
+                                true,
+                            )),
+                    )
+                    .child(base_btn("发送", BtnVariant::Primary).on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                            this.send_shell_cmd();
+                            cx.notify();
+                        }),
+                    ))
+                    .child(base_btn("清空", BtnVariant::Ghost).on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|this, _: &gpui::MouseDownEvent, _, cx| {
+                            this.shell_output.clear();
+                            cx.notify();
+                        }),
+                    )),
+            )
     }
 
     fn render_log_tab(&mut self, cx: &mut Context<Self>) -> gpui::Stateful<Div> {

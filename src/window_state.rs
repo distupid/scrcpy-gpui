@@ -140,3 +140,133 @@ pub fn bring_to_front(_pid: Option<u32>, _title: &str) -> bool {
 pub fn screen_height() -> i32 {
     1080
 }
+
+// ---------- mouse isolation guard (事件穿透防护) ----------
+//
+// Problem: several borderless scrcpy windows (main mirror + virtual
+// displays) overlap on the desktop. A click meant for the main
+// screen can land on a virtual-display window (or vice versa) and
+// be forwarded as a touch into that display — e.g. hitting an
+// in-app back/close area and exiting the app. Windows routes the
+// click to the topmost window only, but the user cannot tell which
+// borderless window is on top, so the click effectively "passes
+// through" to the wrong display.
+//
+// Fix: a WH_MOUSE_LL hook. A button/wheel event whose point is
+// over a scrcpy window that is NOT the foreground window is
+// swallowed and only brings that window to the foreground
+// (click-to-focus, like macOS). Once focused, clicks pass through
+// normally, so each virtual display only receives mouse input
+// while its own window is the active page. Limitation: this is
+// focus-based isolation, not per-display input routing inside
+// scrcpy; a click on the already-focused window is always
+// delivered to that window's display (which is the intent).
+
+#[cfg(windows)]
+mod mouse_guard {
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Mutex;
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
+        SetForegroundWindow, SetWindowsHookExW, TranslateMessage, DispatchMessageW,
+        UnhookWindowsHookEx, WindowFromPoint, MSLLHOOKSTRUCT, MSG, WH_MOUSE_LL,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEWHEEL,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    };
+
+    static SCRCPY_PIDS: Mutex<Option<HashSet<u32>>> = Mutex::new(None);
+    static HOOK_STARTED: AtomicBool = AtomicBool::new(false);
+
+    /// Update the set of scrcpy PIDs the guard protects and make
+    /// sure the hook thread is running. Called from the UI tick.
+    pub fn update_scrcpy_pids(pids: &[u32]) {
+        if let Ok(mut slot) = SCRCPY_PIDS.lock() {
+            *slot = Some(pids.iter().copied().collect());
+        }
+        if !pids.is_empty() && !HOOK_STARTED.swap(true, Ordering::SeqCst) {
+            std::thread::spawn(hook_thread);
+        }
+    }
+
+    fn hook_thread() {
+        unsafe {
+            let hmod = GetModuleHandleW(None).ok();
+            let hook = SetWindowsHookExW(
+                WH_MOUSE_LL,
+                Some(mouse_proc),
+                hmod.map(|m| windows::Win32::Foundation::HINSTANCE(m.0)),
+                0,
+            );
+            let Ok(hook) = hook else {
+                HOOK_STARTED.store(false, Ordering::SeqCst);
+                return;
+            };
+            // Low-level hooks require a message loop on the
+            // installing thread.
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            let _ = UnhookWindowsHookEx(hook);
+            HOOK_STARTED.store(false, Ordering::SeqCst);
+        }
+    }
+
+    unsafe extern "system" fn mouse_proc(
+        code: i32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if code >= 0 {
+            let msg = wparam.0 as u32;
+            let is_button_or_wheel = matches!(
+                msg,
+                WM_LBUTTONDOWN
+                    | WM_LBUTTONUP
+                    | WM_RBUTTONDOWN
+                    | WM_RBUTTONUP
+                    | WM_MBUTTONDOWN
+                    | WM_MBUTTONUP
+                    | WM_XBUTTONDOWN
+                    | WM_XBUTTONUP
+                    | WM_MOUSEWHEEL
+            );
+            if is_button_or_wheel {
+                let info = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                let point: POINT = info.pt;
+                let hwnd = WindowFromPoint(point);
+                if !hwnd.is_invalid() {
+                    let mut pid: u32 = 0;
+                    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                    let is_scrcpy = SCRCPY_PIDS
+                        .lock()
+                        .ok()
+                        .and_then(|slot| slot.as_ref().map(|set| set.contains(&pid)))
+                        .unwrap_or(false);
+                    if is_scrcpy {
+                        let foreground: HWND = GetForegroundWindow();
+                        if foreground != hwnd {
+                            // First click on a non-focused scrcpy
+                            // window: focus only, swallow the
+                            // event so it never reaches that
+                            // display as a touch.
+                            let _ = SetForegroundWindow(hwnd);
+                            return LRESULT(1);
+                        }
+                    }
+                }
+            }
+        }
+        CallNextHookEx(None, code, wparam, lparam)
+    }
+}
+
+#[cfg(windows)]
+pub use mouse_guard::update_scrcpy_pids;
+
+#[cfg(not(windows))]
+pub fn update_scrcpy_pids(_pids: &[u32]) {}

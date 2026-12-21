@@ -23,11 +23,11 @@ scrcpy 也要从磁盘读 `scrcpy-server` 推送），运行时临时解压到
 
 | App.tsx 区域 | GPUI 组件 / 文件 |
 |---|---|
-| 顶栏：logo、标题、N个App运行中徽标、全局音量+锁定（可拖动滑杆）、启动主屏幕、修改默认参数（弹窗）、全部停止 | `src/app.rs::render_header`，分段式滑杆 `slider()` |
-| 左栏 232px：USB/WiFi 页签、设备卡、刷新、WiFi 连接/无线调试、设备信息（总内存/存储/剪切板） | `render_left` / `render_usb_tab` / `render_wifi_tab` |
+| 顶栏：logo、标题、N个App运行中徽标、全局音量+锁定（可拖动滑杆）、启动/关闭主屏幕（状态同步切换）、修改默认参数（模态弹窗）、全部停止 | `src/app.rs::render_header`，分段式滑杆 `slider()` |
+| 左栏 232px：USB/WiFi 页签、设备卡、刷新、WiFi 连接/无线调试、设备信息（总内存/存储/size/density） | `render_left` / `render_usb_tab` / `render_wifi_tab` |
 | 中间：已安装的App（搜索、状态图例、放大条目卡片） | `render_apps` / `render_app_cell`，单击选中、双击新虚拟屏启动（无动作按钮），状态徽标+运行内存，运行中优先、最近使用排序，条目四周等距 |
 | 右栏 300px：当前启动App任务列表 | `render_right_tasks`，运行/排队窗口 + 外部启动的任务，单击选中/窗口置前、双击终止并从列表移除 |
-| 底部：仅日志，向上折叠展开高度=窗口 1/3 + 状态栏（投屏窗口/编码器/音量统计） | `render_footer`，日志行点击复制；日志区「复制日志」复制纯文本到剪贴板，不建文件 |
+| 底部：日志/adb shell 两标签，向上折叠展开高度=窗口 1/3 + 状态栏（投屏窗口/编码器/音量统计）；adb shell 窗口可向指定设备发送命令并显示输出 | `render_footer`，日志行点击复制；日志区「复制日志」复制纯文本到剪贴板，不建文件 |
 | 无边框弹出窗口（原型模拟层） | 真实 scrcpy `--window-borderless` 原生窗口；位置/置顶由 `src/window_state.rs` Win32 跟踪 |
 | 配色/字体/圆角 | index.css 变量 → app.rs 顶部常量（bg #14161a、panel #1e2127、accent #4f9cf9 等） |
 
@@ -49,11 +49,15 @@ GPUI 无原生 range/text input：滑杆用 20 段定位 + 按住拖动跨段更
 - **App 图标**：包名 `pm list packages -3`；应用名
   `scrcpy --list-apps`（≥3.0，真实本地化名称）。图标主路线是
   内嵌图标助手 dex（`tools/icon-helper/`，源码+可复现构建脚本，
-  预编译 dex 5944 字节以 base64 文本提交、内嵌 exe，CI 无需 Android SDK）：经 stdin
-  流式推到手机 `/data/local/tmp/scrcpy-gpui-icons.dex`（PC 不建
-  文件），`app_process` 调 PackageManager 导出系统渲染图标
-  （自适应/主题图标原样，192×192 PNG 经 stdout 二进制协议回传
-  内存），用完删除手机临时 dex。dex 漏掉的走回退：`pm path` →
+  预编译 dex 5944 字节以 base64 文本提交、内嵌 exe，CI 无需 Android SDK）：经
+  `adb exec-out` 原始通道 stdin 流式推到手机
+  `/data/local/tmp/scrcpy-gpui-icons.dex`（PC 不建文件；旧版走
+  `adb shell cat` 二进制 stdin 会被 shell 通道损坏/截断导致 dex
+  加载失败且无日志，现已改 exec-out 并校验手机端文件大小），
+  `app_process` 调 PackageManager 导出全部非系统 App 的系统渲染
+  图标（自适应/主题图标原样，192×192 PNG 经 stdout 二进制协议
+  回传内存），用完删除手机临时 dex。推送结果/退出码/stdout
+  字节数/图标数/stderr 尾行都写日志，失败原因可见。dex 漏掉的走回退：`pm path` →
   `adb exec-out cat` 把 APK 流式读入内存解 zip 提取（含自适应
   前景/背景合成）。图标只做会话内内存缓存。
 - **无边框**：虚拟屏与主屏幕镜像都带 `--window-borderless`（去掉
@@ -65,7 +69,9 @@ GPUI 无原生 range/text input：滑杆用 20 段定位 + 按住拖动跨段更
   `ISimpleAudioVolume::SetMasterVolume`，与系统音量合成器同一机制）。
   锁定开：全部已运行/新启动/重启窗口强制同步全局音量，tick 周期
   重试（会话在出声后才出现）；滑杆小圆点可按住拖动，拖动实时
-  更新并异步应用。
+  更新并异步应用。枚举全部活动渲染端点（不只默认 console 端点），
+  单个失效会话跳过不中断整批（旧版一个过期会话的 GetProcessId
+  失败会让整批锁定静默失效）；应用结果/未找到会话的诊断写日志。
 - **单实例**：Named Mutex `Local\ScrcpyGpuiManager.SingleInstance`，
   重复启动按标题找已有窗口恢复并置前，然后退出。
 - **配置**：存注册表 `HKCU\Software\ScrcpyGpuiManager` 的
@@ -139,14 +145,14 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
 
 1. 指定设备后点中间「获取已安装的App」（`pm list packages -3` +
    名称/图标，图标内存缓存）。左栏底部显示设备总内存/存储/
-   剪切板内容（Android 10+ 剪切板通常被系统限制读不到，会如实
-   显示原因；能读到时点击可复制到电脑剪贴板）。
+   屏幕 size（`wm size`）/density（`wm density`）。
 2. 搜索过滤，单击选中、双击在新虚拟屏启动（条目无动作按钮）。
    每条目显示状态徽标（未运行/主屏运行中/虚拟屏运行中·display N/
    排队等待编码器/运行中·后台），运行中的排前面并显示占用内存
    （RSS，约 3 秒刷新）；其余按最近使用排序（本程序启动记录优先，
-   其次设备 usagestats/recents，读不到时按名称）。条目 328px 宽、
-   四周 12px 等距。
+   其次设备 usagestats/recents，读不到时按名称）。条目响应式排列：
+   列数按中间栏宽度自适应、条目拉伸填满整行宽度、四周 12px 等距，
+   信息/状态徽标/内存不丢。
 3. 双击条目：新建虚拟屏幕启动 App，以默认参数（默认竖屏
    `--new-display=1080x1920/320`，弹出窗口高度 = Windows 屏幕高度、
    宽度按竖屏比例 + `--window-borderless`
@@ -205,11 +211,16 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
 - **图标**：dex 路线拿系统渲染图标，覆盖自适应/主题图标；
   dex 失败时回退逐个流式拉 APK 提取（较慢，后台进行）。
   两条路线都拿不到的显示首字母占位。dex 运行时行为需实机验证。
-- **剪切板**：Android 10+ 限制剪切板读取（仅前台 App/默认
-  输入法），shell 通常读不到，左栏会如实显示系统限制。
 - **音量**：WASAPI 会话在 scrcpy 实际出声后才出现，锁定同步靠
   tick 重试，刚启动的几秒内可能短暂不同步；`--no-audio` 的窗口
-  无会话可调。
+  无会话可调。日志会写「音量已应用到 N 个音频会话」或未找到
+  会话时当前有会话的 PID 列表，便于定位。
+- **鼠标事件隔离**：多个无边框 scrcpy 窗口重叠时，点击可能落到
+  非预期的虚拟屏窗口并作为触摸传导导致 App 退出。程序装
+  WH_MOUSE_LL 低级鼠标钩子：点在非前台 scrcpy 窗口上的首击只
+  聚焦该窗口、吞掉点击/滚轮不下发；窗口已是前台后点击正常
+  通过。每个虚拟屏只在自己窗口为当前页面时接受鼠标输入。
+  局限：这是焦点级隔离，不是 scrcpy 内部按 display 路由输入。
 - **窗口跟踪**：按 PID 匹配 scrcpy 窗口（同 PID 多窗口取最大者），
   标题仅作回退；最小化窗口的矩形可能不准，恢复位置以最后一次
   正常矩形为准。

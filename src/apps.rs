@@ -351,7 +351,12 @@ const ICON_HELPER_REMOTE: &str = "/data/local/tmp/scrcpy-gpui-icons.dex";
 /// DataOutputStream). Anything malformed yields what parsed so far.
 pub fn parse_icon_protocol(bytes: &[u8]) -> Vec<(String, Arc<Image>)> {
     let mut out = Vec::new();
-    let mut pos = 0usize;
+    // Tolerate leading noise (some ROMs/app_process print warnings
+    // to stdout before main runs): start at the magic if present.
+    let mut pos = bytes
+        .windows(4)
+        .position(|w| w == b"SGPI")
+        .unwrap_or(0);
     let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
         let slice = bytes.get(*pos..*pos + n)?;
         *pos += n;
@@ -389,36 +394,83 @@ pub fn parse_icon_protocol(bytes: &[u8]) -> Vec<(String, Arc<Image>)> {
 
 /// Icons via the on-device dex helper: push dex (stdin stream, no
 /// PC file), run with app_process, parse stdout, delete the phone
-/// temp file. Errors are returned for logging; caller falls back
-/// to APK extraction.
+/// temp file. Always returns diagnostic log lines (push result,
+/// exit code, stdout/stderr sizes, icon count) so a failure is
+/// visible in the UI log instead of silently falling back — the
+/// old version discarded stderr/exit code and a corrupt dex push
+/// (binary stdin through `adb shell`) failed invisibly.
 pub fn ensure_icons_dex(
     adb: &Adb,
     serial: &str,
     packages: &[String],
-) -> Result<Vec<(String, Arc<Image>)>, String> {
+) -> (Vec<(String, Arc<Image>)>, Vec<String>) {
+    let mut log = Vec::new();
     if packages.is_empty() {
-        return Ok(Vec::new());
+        return (Vec::new(), log);
     }
-    let dex = decode_base64(ICON_HELPER_DEX_B64)
+    let Some(dex) = decode_base64(ICON_HELPER_DEX_B64)
         .filter(|d| d.len() >= 100 && &d[..3] == b"dex")
-        .ok_or_else(|| "内嵌图标 dex 缺失/无效，改用拉 APK 提取图标".to_string())?;
-    adb.push_bytes(serial, ICON_HELPER_REMOTE, &dex)?;
+    else {
+        log.push("图标 dex：内嵌 dex 缺失/无效，改用拉 APK 提取图标".into());
+        return (Vec::new(), log);
+    };
+    if let Err(e) = adb.push_bytes(serial, ICON_HELPER_REMOTE, &dex) {
+        log.push(format!("图标 dex：推送失败（{e}），改用拉 APK 提取图标"));
+        return (Vec::new(), log);
+    }
+    log.push(format!(
+        "图标 dex：已推送 {} 字节到手机 {}（大小已校验），app_process 执行中…",
+        dex.len(),
+        ICON_HELPER_REMOTE
+    ));
+    // No package args: helper exports every non-system package.
+    // Passing 100+ package names makes a very long shell command
+    // line that some ROMs truncate; exporting all is one short,
+    // fixed command and we keep only the packages we asked for.
     let cmdline = format!(
-        "CLASSPATH={ICON_HELPER_REMOTE} app_process /system/bin com.scrcpygpui.IconHelper {}",
-        packages.join(" ")
+        "CLASSPATH={ICON_HELPER_REMOTE} app_process /system/bin com.scrcpygpui.IconHelper"
     );
     let result = adb.exec_out_cmd(serial, &cmdline);
     // Always remove the phone temp file, success or failure.
     let _ = adb.shell(serial, &["rm", "-f", ICON_HELPER_REMOTE]);
-    let bytes = result?;
-    let icons = parse_icon_protocol(&bytes);
+    let raw = match result {
+        Ok(raw) => raw,
+        Err(e) => {
+            log.push(format!("图标 dex：执行失败（{e}），改用拉 APK 提取图标"));
+            return (Vec::new(), log);
+        }
+    };
+    let wanted: std::collections::HashSet<&str> =
+        packages.iter().map(|p| p.as_str()).collect();
+    let icons: Vec<(String, Arc<Image>)> = parse_icon_protocol(&raw.stdout)
+        .into_iter()
+        .filter(|(pkg, _)| wanted.contains(pkg.as_str()))
+        .collect();
+    let stderr_tail: String = raw
+        .stderr
+        .lines()
+        .rev()
+        .take(3)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" | ");
+    log.push(format!(
+        "图标 dex：退出码 {}，stdout {} 字节，解析到 {} 个图标{}",
+        raw.code.map(|c| c.to_string()).unwrap_or_else(|| "?".into()),
+        raw.stdout.len(),
+        icons.len(),
+        if stderr_tail.trim().is_empty() {
+            String::new()
+        } else {
+            format!("，stderr: {}", stderr_tail.trim())
+        }
+    ));
     if icons.is_empty() {
-        return Err(format!(
-            "图标 dex 未返回图标（stdout {} 字节），改用拉 APK 提取",
-            bytes.len()
-        ));
+        log.push("图标 dex：未返回图标，改用拉 APK 提取图标".into());
     }
-    Ok(icons)
+    (icons, log)
 }
 
 /// All missing icons: dex first (system-rendered, fast), APK
@@ -434,17 +486,9 @@ pub fn ensure_icons_all(
     }
     let mut log = Vec::new();
     let packages: Vec<String> = missing.iter().map(|a| a.package.clone()).collect();
-    let mut done: Vec<(String, Arc<Image>)> = Vec::new();
-    match ensure_icons_dex(adb, serial, &packages) {
-        Ok(icons) => {
-            log.push(format!(
-                "图标 dex 已导出 {} 个系统渲染图标（手机临时 dex 用完已删除）",
-                icons.len()
-            ));
-            done = icons;
-        }
-        Err(e) => log.push(e),
-    }
+    let (icons, dex_log) = ensure_icons_dex(adb, serial, &packages);
+    log.extend(dex_log);
+    let mut done = icons;
     let have: std::collections::HashSet<&str> =
         done.iter().map(|(p, _)| p.as_str()).collect();
     let rest: Vec<UserApp> = missing

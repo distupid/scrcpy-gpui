@@ -105,6 +105,36 @@ pub fn run_hidden_bytes(program: &PathBuf, args: &[&str]) -> std::io::Result<Vec
     }
 }
 
+/// Raw stdout bytes + stderr text + exit code, even on failure.
+/// The icon-helper dex diagnostics need stderr/exit code: the old
+/// bytes-only helper discarded both, so a dex that crashed on the
+/// phone looked identical to "no icons" in the log.
+pub struct RawOutput {
+    pub code: Option<i32>,
+    pub stdout: Vec<u8>,
+    pub stderr: String,
+}
+
+pub fn run_hidden_raw(program: &PathBuf, args: &[&str]) -> std::io::Result<RawOutput> {
+    let mut cmd = Command::new(program);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output()?;
+    Ok(RawOutput {
+        code: out.status.code(),
+        stdout: out.stdout,
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+    })
+}
+
 /// Like `run_hidden_bytes` but feeds `input` to stdin. Used to push
 /// the embedded icon-helper dex to the phone
 /// (`adb shell 'cat > /data/local/tmp/...'`) without creating any
@@ -145,11 +175,10 @@ pub struct DeviceInfo {
     pub mem_avail_kb: Option<u64>,
     pub storage_total_kb: Option<u64>,
     pub storage_avail_kb: Option<u64>,
-    /// Clipboard text when readable; `clipboard_note` explains why
-    /// not (Android 10+ restricts clipboard reads to the focused
-    /// app / default IME, so shell usually cannot read it).
-    pub clipboard: Option<String>,
-    pub clipboard_note: String,
+    /// Physical display size "1080x2400" (`wm size`, override wins).
+    pub display_size: Option<String>,
+    /// Display density dpi (`wm density`, override wins).
+    pub density_dpi: Option<u32>,
 }
 
 pub fn parse_meminfo(stdout: &str) -> (Option<u64>, Option<u64>) {
@@ -182,6 +211,37 @@ pub fn parse_df_k(stdout: &str) -> (Option<u64>, Option<u64>) {
         }
     }
     (None, None)
+}
+
+/// Parse `wm size`: "Physical size: 1080x2400" and optionally
+/// "Override size: 720x1600" (override is what apps actually see).
+pub fn parse_wm_size(stdout: &str) -> Option<String> {
+    let mut physical = None;
+    for line in stdout.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("Override size:") {
+            return Some(v.trim().to_string());
+        }
+        if let Some(v) = line.strip_prefix("Physical size:") {
+            physical = Some(v.trim().to_string());
+        }
+    }
+    physical
+}
+
+/// Parse `wm density`: "Physical density: 420" / "Override density: 320".
+pub fn parse_wm_density(stdout: &str) -> Option<u32> {
+    let mut physical = None;
+    for line in stdout.lines() {
+        let line = line.trim();
+        if let Some(v) = line.strip_prefix("Override density:") {
+            return v.trim().parse().ok();
+        }
+        if let Some(v) = line.strip_prefix("Physical density:") {
+            physical = v.trim().parse().ok();
+        }
+    }
+    physical
 }
 
 /// Parse `ps -A -o NAME,RSS` into package -> summed RSS (KB),
@@ -381,30 +441,65 @@ impl Adb {
             .map_err(|e| format!("无法读取设备文件 {remote}：{e}"))
     }
 
-    /// Push in-memory bytes to a phone path via stdin
-    /// (`adb shell 'cat > <remote>'`): no PC file is created.
+    /// Push in-memory bytes to a phone path via stdin, no PC file.
+    /// Uses `adb exec-out` (raw channel, no PTY): the old
+    /// `adb shell 'cat > ...'` route runs through the shell service,
+    /// which on several ROMs/Windows builds mangles or truncates
+    /// binary stdin, leaving a corrupt dex that app_process then
+    /// refuses to load — icons silently never appeared. exec-out
+    /// is binary-safe (same channel as `exec-out screencap -p`).
+    /// The written size is verified on-device before returning.
     pub fn push_bytes(&self, serial: &str, remote: &str, bytes: &[u8]) -> Result<(), String> {
         let cmd = format!("cat > {remote} && chmod 644 {remote}");
-        let out = run_hidden_stdin(&self.exe, &["-s", serial, "shell", &cmd], bytes)
+        let out = run_hidden_stdin(&self.exe, &["-s", serial, "exec-out", &cmd], bytes)
             .map_err(|e| format!("推送临时文件到手机失败：{e}"))?;
-        if out.success {
-            Ok(())
-        } else {
-            Err(format!("推送临时文件到手机失败：{}", out.combined()))
+        if !out.success {
+            return Err(format!("推送临时文件到手机失败：{}", out.combined()));
         }
+        // Verify size: a short write must be diagnosed here, not as
+        // a mysterious app_process failure later.
+        let check = self.shell(serial, &["stat", "-c", "%s", remote]);
+        if let Ok(check) = check {
+            if let Ok(size) = check.stdout.trim().parse::<usize>() {
+                if size != bytes.len() {
+                    return Err(format!(
+                        "推送临时文件大小不一致：手机上 {size} 字节，期望 {} 字节（stdin 流被截断/损坏）",
+                        bytes.len()
+                    ));
+                }
+            }
+        }
+        Ok(())
     }
 
-    /// Run a shell command line and capture raw stdout bytes
-    /// (`adb exec-out <cmdline>`), for the icon-helper dex protocol.
-    pub fn exec_out_cmd(&self, serial: &str, cmdline: &str) -> Result<Vec<u8>, String> {
-        run_hidden_bytes(&self.exe, &["-s", serial, "exec-out", cmdline])
+    /// Run a shell command line capturing raw stdout + stderr +
+    /// exit code (`adb exec-out <cmdline>`), for the icon-helper
+    /// dex protocol and its diagnostics.
+    pub fn exec_out_cmd(&self, serial: &str, cmdline: &str) -> Result<RawOutput, String> {
+        run_hidden_raw(&self.exe, &["-s", serial, "exec-out", cmdline])
             .map_err(|e| format!("设备命令执行失败：{e}"))
     }
 
-    /// Total/available RAM, /data storage, and clipboard text for
-    /// the left column. Clipboard: try the ROM shell interfaces;
-    /// Android 10+ normally blocks shell clipboard reads, in which
-    /// case the note says so honestly instead of faking content.
+    /// Run one user-typed adb shell command line on the designated
+    /// device (bottom adb-shell window). Returns combined output.
+    pub fn shell_command(&self, serial: &str, cmdline: &str) -> Result<String, String> {
+        let out = self
+            .run(&["-s", serial, "shell", cmdline])
+            .map_err(|e| format!("无法运行 adb：{e}"))?;
+        let text = out.combined();
+        if out.success || !text.is_empty() {
+            Ok(if text.is_empty() {
+                "(无输出)".into()
+            } else {
+                text
+            })
+        } else {
+            Err(text)
+        }
+    }
+
+    /// Total/available RAM, /data storage, display size and
+    /// density for the left column.
     pub fn device_info(&self, serial: &str) -> DeviceInfo {
         let mut info = DeviceInfo::default();
         if let Ok(out) = self.shell(serial, &["cat", "/proc/meminfo"]) {
@@ -417,33 +512,11 @@ impl Adb {
             info.storage_total_kb = total;
             info.storage_avail_kb = avail;
         }
-        // Clipboard attempts, most standard first. `cmd clipboard`
-        // exists on some builds; `service call clipboard` needs
-        // parcel marshalling and is not attempted.
-        let mut note = "系统限制无法读取（Android 10+ 剪切板仅前台 App/默认输入法可读）";
-        for args in [
-            vec!["cmd", "clipboard", "get"],
-            vec!["cmd", "clipboard", "get-primary-clip"],
-        ] {
-            if let Ok(out) = self.shell(serial, &args) {
-                let text = out.stdout.trim().to_string();
-                let lower = text.to_ascii_lowercase();
-                if out.success
-                    && !text.is_empty()
-                    && !lower.contains("unknown")
-                    && !lower.contains("exception")
-                    && !lower.contains("no shell command")
-                {
-                    info.clipboard = Some(text);
-                    note = "";
-                    break;
-                }
-            }
+        if let Ok(out) = self.shell(serial, &["wm", "size"]) {
+            info.display_size = parse_wm_size(&out.stdout);
         }
-        if info.clipboard.is_none() {
-            // Distinguish "empty clipboard" from "blocked" only
-            // when a command clearly succeeded with no content.
-            info.clipboard_note = note.to_string();
+        if let Ok(out) = self.shell(serial, &["wm", "density"]) {
+            info.density_dpi = parse_wm_density(&out.stdout);
         }
         info
     }
@@ -479,5 +552,18 @@ mod tests {
         assert!(!rss.contains_key("system_server"));
         assert_eq!(fmt_kb(8 * 1024 * 1024), "8.0 GB");
         assert_eq!(fmt_kb(512 * 1024), "512 MB");
+        assert_eq!(
+            parse_wm_size("Physical size: 1080x2400\nOverride size: 720x1600\n"),
+            Some("720x1600".to_string())
+        );
+        assert_eq!(
+            parse_wm_size("Physical size: 1080x2400\n"),
+            Some("1080x2400".to_string())
+        );
+        assert_eq!(
+            parse_wm_density("Physical density: 420\nOverride density: 320\n"),
+            Some(320)
+        );
+        assert_eq!(parse_wm_density("Physical density: 420\n"), Some(420));
     }
 }

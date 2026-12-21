@@ -354,13 +354,52 @@ fn attempt_verified(
     display_id: u32,
     args: &[&str],
 ) -> bool {
-    let _ = adb.shell(serial, args);
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    let tasks = fetch_tasks(adb, serial);
-    if !tasks.iter().any(|t| t.package == package) {
-        return true; // app exited; nothing left to pin
+    // Black-screen time during pull-back is mostly wasted waiting:
+    // the old code slept 150ms + a full dumpsys after *every*
+    // mechanism, including ones the ROM rejected instantly
+    // ("Unknown command"). Now: if the command output itself says
+    // it was rejected, fail immediately with no sleep/dumpsys;
+    // otherwise verify with short 60ms polls (max ~180ms) and stop
+    // as soon as the task is settled.
+    if let Ok(out) = adb.shell(serial, args) {
+        let text = out.combined().to_ascii_lowercase();
+        if text.contains("unknown command")
+            || text.contains("unknown option")
+            || text.contains("error: unknown")
+            || text.contains("exception occurred")
+            || text.contains("securityexception")
+            || text.contains("permission denial")
+        {
+            return false;
+        }
     }
-    settled_on(&tasks, package, display_id)
+    for _ in 0..3 {
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let tasks = fetch_tasks(adb, serial);
+        if !tasks.iter().any(|t| t.package == package) {
+            return true; // app exited; nothing left to pin
+        }
+        if settled_on(&tasks, package, display_id) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Last pull-back mechanism label that verified successfully.
+/// Trying it first on the next jump avoids re-walking mechanisms
+/// this ROM rejects, which is where most black-screen time went.
+static LAST_GOOD_MECHANISM: std::sync::Mutex<Option<String>> =
+    std::sync::Mutex::new(None);
+
+fn remember_mechanism(label: &str) {
+    if let Ok(mut slot) = LAST_GOOD_MECHANISM.lock() {
+        *slot = Some(label.to_string());
+    }
+}
+
+fn last_good_mechanism() -> Option<String> {
+    LAST_GOOD_MECHANISM.lock().ok().and_then(|s| s.clone())
 }
 
 /// Pull `package`'s task(s) back onto `display_id` with lossless
@@ -380,27 +419,34 @@ pub fn pull_back(
     allow_force_restart: bool,
 ) -> Result<String, String> {
     let disp = display_id.to_string();
-    // 1) Direct task move (lossless, keeps playback state): try
-    //    every stray task; a mechanism counts only when the whole
-    //    package verifies settled on the pinned display.
+    // Build every lossless attempt up front, then try the
+    // mechanism that last verified on this ROM first (black-screen
+    // time is mostly spent walking rejected mechanisms).
+    let mut attempts: Vec<(String, Vec<String>)> = Vec::new();
     for task in task_ids {
         let task_s = task.to_string();
-        for args in [
-            vec!["cmd", "activity", "move-task-to-display", &task_s, &disp],
-            vec!["cmd", "activity", "task", "move-to-display", &task_s, &disp],
-            vec!["am", "task", "move-to-display", &task_s, &disp],
+        for (label, args) in [
+            (
+                "cmd activity move-task-to-display",
+                vec!["cmd", "activity", "move-task-to-display", &task_s, &disp],
+            ),
+            (
+                "cmd activity task move-to-display",
+                vec!["cmd", "activity", "task", "move-to-display", &task_s, &disp],
+            ),
+            (
+                "am task move-to-display",
+                vec!["am", "task", "move-to-display", &task_s, &disp],
+            ),
         ] {
-            if attempt_verified(adb, serial, package, display_id, &args) {
-                return Ok(format!(
-                    "move-task-to-display task {task} -> display {display_id}（无损，已校验）"
-                ));
-            }
+            attempts.push((
+                format!("{label} task {task}"),
+                args.iter().map(|a| a.to_string()).collect(),
+            ));
         }
     }
-    if let Some(component) = resolve_launcher(adb, serial, package) {
-        // 2) Re-front / re-create the task on the target display
-        //    without killing the process. NEW_TASK (0x10000000)
-        //    first; CLEAR_TOP (0x04000000) variant next.
+    let component = resolve_launcher(adb, serial, package);
+    if let Some(component) = &component {
         for (label, args) in [
             (
                 "am start --display + NEW_TASK",
@@ -408,7 +454,7 @@ pub fn pull_back(
                     "am", "start", "--display", &disp, "-f", "0x10000000",
                     "-a", "android.intent.action.MAIN",
                     "-c", "android.intent.category.LAUNCHER",
-                    "-n", &component,
+                    "-n", component.as_str(),
                 ],
             ),
             (
@@ -417,7 +463,7 @@ pub fn pull_back(
                     "am", "start", "--display", &disp, "-f", "0x14000000",
                     "-a", "android.intent.action.MAIN",
                     "-c", "android.intent.category.LAUNCHER",
-                    "-n", &component,
+                    "-n", component.as_str(),
                 ],
             ),
             (
@@ -426,7 +472,7 @@ pub fn pull_back(
                     "am", "start", "--display", &disp,
                     "-a", "android.intent.action.MAIN",
                     "-c", "android.intent.category.LAUNCHER",
-                    "-n", &component,
+                    "-n", component.as_str(),
                 ],
             ),
             (
@@ -435,35 +481,57 @@ pub fn pull_back(
                     "cmd", "activity", "start-activity", "--display", &disp,
                     "-a", "android.intent.action.MAIN",
                     "-c", "android.intent.category.LAUNCHER",
-                    "-n", &component,
+                    "-n", component.as_str(),
+                ],
+            ),
+            (
+                "monkey --display",
+                vec![
+                    "monkey", "-p", package,
+                    "-c", "android.intent.category.LAUNCHER",
+                    "--display", &disp, "1",
                 ],
             ),
         ] {
-            if attempt_verified(adb, serial, package, display_id, &args) {
-                return Ok(format!("{label} {display_id} -n {component}（无损，已校验）"));
-            }
+            attempts.push((
+                label.to_string(),
+                args.iter().map(|a| a.to_string()).collect(),
+            ));
         }
-        // Monkey with display (some ROMs honour it).
-        let args = [
-            "monkey", "-p", package,
-            "-c", "android.intent.category.LAUNCHER",
-            "--display", &disp, "1",
-        ];
-        if attempt_verified(adb, serial, package, display_id, &args) {
-            return Ok(format!("monkey --display {display_id} -p {package}（无损，已校验）"));
+    }
+    if let Some(good) = last_good_mechanism() {
+        // Stable partition: last-good mechanism first.
+        attempts.sort_by_key(|(label, _)| {
+            if label.starts_with(&good) { 0 } else { 1 }
+        });
+    }
+    for (label, args) in &attempts {
+        let arg_refs: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+        if attempt_verified(adb, serial, package, display_id, &arg_refs) {
+            let mechanism = label
+                .split(" task ")
+                .next()
+                .unwrap_or(label)
+                .to_string();
+            remember_mechanism(&mechanism);
+            return Ok(format!(
+                "{label} -> display {display_id}（无损，已校验）"
+            ));
         }
-        // 3) Destructive last resort, ONLY when explicitly enabled:
-        //    force-stop + relaunch born on the virtual display.
-        //    Default off — restarting to the virtual display must
-        //    not be how a jump is routinely fixed.
-        if allow_force_restart {
+    }
+    // Destructive last resort, ONLY when explicitly enabled:
+    // force-stop + relaunch born on the virtual display. Default
+    // off — restarting to the virtual display must not be how a
+    // jump is routinely fixed.
+    if allow_force_restart {
+        if let Some(component) = &component {
             let _ = adb.shell(serial, &["am", "force-stop", package]);
             std::thread::sleep(std::time::Duration::from_millis(300));
             let args = [
                 "am", "start", "--display", &disp,
                 "-a", "android.intent.action.MAIN",
                 "-c", "android.intent.category.LAUNCHER",
-                "-n", &component,
+                "-n", component.as_str(),
             ];
             if attempt_verified(adb, serial, package, display_id, &args) {
                 return Ok(format!(
