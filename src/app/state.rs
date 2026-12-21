@@ -74,6 +74,23 @@ pub(super) enum UiEvent {
     /// Guard poll outcome: card_id, package, package identified
     /// in dumpsys tasks. Drives the consecutive-failure warning.
     PinIdentification(u64, String, bool),
+    /// Background helper setup finished (push/guard/lock spawn
+    /// all off the UI thread; see logic::spawn_helper_lock).
+    HelperReady(HelperOutcome),
+    /// Background software-encoder lookup finished; retry start.
+    SwEncoderFound(u64, String, Option<String>),
+}
+
+/// Result of background on-device helper setup. Carries the
+/// resident processes back to the UI thread for ownership.
+pub(super) struct HelperOutcome {
+    pub(super) card_id: u64,
+    pub(super) serial: String,
+    pub(super) pushed: bool,
+    pub(super) allow_written: Option<String>,
+    pub(super) lock: Option<helper::HelperProc>,
+    pub(super) guard: Option<helper::HelperProc>,
+    pub(super) logs: Vec<(LogLevel, String)>,
 }
 
 /// Device connection state (left column).
@@ -131,6 +148,9 @@ pub(super) struct PinState {
     /// Consecutive dumpsys identification failures per card and
     /// whether the user has already been warned about this streak.
     pub(super) identification: IdentificationFailures,
+    /// Cards whose helper setup thread is still running, so tick
+    /// does not spawn duplicates while push is in flight.
+    pub(super) helper_pending: HashSet<u64>,
 }
 
 /// Counts consecutive guard polls where a pinned card's package

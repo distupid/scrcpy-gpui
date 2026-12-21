@@ -90,7 +90,7 @@ impl HelperProc {
     }
     pub fn stop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
+        let _ = self.child.try_wait();
     }
 }
 
@@ -171,7 +171,12 @@ pub struct HelperManager {
 impl HelperManager {
     pub fn stop_lock(&mut self, card_id: u64) {
         if let Some(mut p) = self.locks.remove(&card_id) {
-            p.stop();
+            // Reap off the UI thread (adb shell stream can be
+            // slow to die; wait() must never stall tick).
+            std::thread::spawn(move || {
+                let _ = p.child.kill();
+                let _ = p.child.wait();
+            });
         }
     }
     pub fn stop_all(&mut self) {

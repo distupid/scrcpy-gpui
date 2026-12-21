@@ -337,8 +337,12 @@ impl ProcessManager {
 
     pub fn stop(&mut self, card_id: u64) -> bool {
         if let Some(mut proc) = self.running.remove(&card_id) {
-            let _ = proc.child.kill();
-            let _ = proc.child.wait();
+            // Reap on a background thread: wait() on the UI
+            // thread stalls if scrcpy is slow to die.
+            std::thread::spawn(move || {
+                let _ = proc.child.kill();
+                let _ = proc.child.wait();
+            });
             true
         } else {
             false

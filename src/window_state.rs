@@ -89,6 +89,15 @@ mod imp {
         search
     }
 
+    /// One EnumWindows snapshot serving every running card
+    /// (tick used to snapshot the whole desktop once per card).
+    pub fn rects_for_pids(pids: &[u32]) -> HashMap<u32, WindowRect> {
+        let snap = snapshot();
+        pids.iter()
+            .filter_map(|pid| snap.by_pid.get(pid).map(|(_, r)| (*pid, *r)))
+            .collect()
+    }
+
     pub fn rect_for_pid_or_title(pid: Option<u32>, title: &str) -> Option<WindowRect> {
         let snap = snapshot();
         if let Some(pid) = pid {
@@ -126,11 +135,15 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{bring_to_front, rect_for_pid_or_title, screen_height};
+pub use imp::{bring_to_front, rect_for_pid_or_title, rects_for_pids, screen_height};
 
 #[cfg(not(windows))]
 pub fn rect_for_pid_or_title(_pid: Option<u32>, _title: &str) -> Option<WindowRect> {
     None
+}
+#[cfg(not(windows))]
+pub fn rects_for_pids(_pids: &[u32]) -> std::collections::HashMap<u32, WindowRect> {
+    std::collections::HashMap::new()
 }
 #[cfg(not(windows))]
 pub fn bring_to_front(_pid: Option<u32>, _title: &str) -> bool {

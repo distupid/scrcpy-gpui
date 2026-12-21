@@ -80,7 +80,6 @@ impl AppView {
         let mut view = Self {
             cfg,
             runtime,
-            adb,
             procs,
             device: DeviceState::default(),
             app_list: AppListState::default(),
@@ -109,6 +108,8 @@ impl AppView {
             vol_tx,
             helpers: helper::HelperManager::default(),
             sw_encoder_cache: HashMap::new(),
+            sw_lookup_pending: HashSet::new(),
+            tick_warn_at: None,
         };
         for line in startup_logs {
             view.log(LogLevel::Warn, line);
@@ -277,8 +278,21 @@ impl AppView {
     /// before kill_all on exit so the last-closed position is
     /// what gets persisted, not the last 500ms tick sample.
     pub(super) fn capture_all_positions(&mut self) {
-        for id in self.procs.running_ids() {
-            self.capture_card_position(id);
+        // One desktop snapshot for all cards (was one full
+        // EnumWindows per card every 500ms tick).
+        let ids = self.procs.running_ids();
+        let pids: Vec<u32> = ids.iter().filter_map(|id| self.procs.pid_of(*id)).collect();
+        let rects = window_state::rects_for_pids(&pids);
+        for id in ids {
+            if let Some(rect) = self.procs.pid_of(id).and_then(|pid| rects.get(&pid)) {
+                if Self::rect_is_normal(rect) {
+                    if let Some(card) =
+                        self.cfg.cards.iter().find(|c| c.id == id).cloned()
+                    {
+                        self.record_position(&card, *rect);
+                    }
+                }
+            }
         }
     }
 
@@ -563,12 +577,26 @@ impl AppView {
         if !own_slot && used >= limit {
             let key = format!("{}|{}", card.serial, card.params.codec);
             if !self.sw_encoder_cache.contains_key(&key) {
-                let found = scrcpy::find_software_encoder(
-                    &self.runtime.scrcpy,
-                    &card.serial,
-                    &card.params.codec,
-                );
-                self.sw_encoder_cache.insert(key.clone(), found);
+                // --list-encoders is a synchronous scrcpy/adb round
+                // trip: never on the UI thread (round 14 freeze).
+                // Queue the card, look up in background, retry
+                // start when UiEvent::SwEncoderFound arrives.
+                if self.sw_lookup_pending.insert(key.clone()) {
+                    let exe = self.runtime.scrcpy.clone();
+                    let serial = card.serial.clone();
+                    let codec = card.params.codec.clone();
+                    let tx = self.tx.clone();
+                    std::thread::spawn(move || {
+                        let found = scrcpy::find_software_encoder(&exe, &serial, &codec);
+                        let _ = tx.send(UiEvent::SwEncoderFound(card_id, key, found));
+                    });
+                }
+                if let Some(slot) = self.cfg.cards.iter_mut().find(|c| c.id == card_id) {
+                    slot.encoder_queued = true;
+                }
+                self.log(LogLevel::Info, format!("{} 编码器超限，正在后台查询软件编码器…", card.title));
+                self.mark_dirty();
+                return;
             }
             software_encoder = self.sw_encoder_cache.get(&key).cloned().flatten();
             if software_encoder.is_none() {
@@ -612,27 +640,25 @@ impl AppView {
             LogLevel::Cmd,
             format!("$ {}", scrcpy::command_preview(&card, self.procs.version)),
         );
-        // Snapshot display ids BEFORE scrcpy creates the virtual
-        // display, so the new id can be identified and pinned.
-        let pin_target = if card.kind == CardKind::Virtual && card.package.is_some() {
-            let adb = Adb::new(self.runtime.adb.clone());
-            Some(display_pin::list_display_ids(&adb, &card.serial))
-        } else {
-            None
-        };
+        // No synchronous dumpsys snapshot here: that adb round
+        // trip on the UI thread froze the main window on every
+        // virtual launch (round 14). The display id comes from
+        // scrcpy stdout; the background identification fallback
+        // binds via the app task's own non-zero display.
+        let pin_target = card.kind == CardKind::Virtual && card.package.is_some();
         match self.procs.start(&card, self.proc_log_tx.clone()) {
             Ok(pid) => {
                 self.log(LogLevel::Ok, format!("{} 已启动，PID {pid}", card.title));
                 self.ui.status = format!("{} 运行中", card.title);
                 self.apply_volume_to(card_id);
-                if let (Some(before), Some(package)) = (pin_target, card.package.clone()) {
+                if pin_target {
+                    let package = card.package.clone().unwrap_or_default();
                     let taken: HashSet<u32> =
                         self.pin.pinned_displays.values().copied().collect();
                     self.spawn_display_pin(
                         card_id,
                         card.serial.clone(),
                         package,
-                        before,
                         taken,
                     );
                 }
@@ -644,10 +670,15 @@ impl AppView {
                         .map(|v| v.supports_new_display())
                         .unwrap_or(false)
                     {
-                        match scrcpy::launch_app_monkey(&self.adb, &card.serial, pkg, None) {
-                            Ok(text) => self.log(LogLevel::Info, text),
-                            Err(e) => self.log(LogLevel::Err, e),
-                        }
+                        let adb = Adb::new(self.runtime.adb.clone());
+                        let serial = card.serial.clone();
+                        let pkg = pkg.clone();
+                        let tx = self.tx.clone();
+                        std::thread::spawn(move || {
+                            let _ = tx.send(UiEvent::AppShell(
+                                scrcpy::launch_app_monkey(&adb, &serial, &pkg, None),
+                            ));
+                        });
                     }
                 }
             }
@@ -662,29 +693,37 @@ impl AppView {
         self.mark_dirty();
     }
 
-    /// Ensure the helper dex is on the device and the main-display
-    /// guard is running with the current cast package allow-list.
-    /// Called when a virtual card binds its display; failures log
-    /// and leave the dumpsys fallback guard in charge.
-    pub(super) fn ensure_helper_guard(&mut self, serial: &str) {
-        if !self.helpers.pushed.contains(serial) {
-            match helper::push_helper(&self.adb, serial) {
-                Ok(len) => {
-                    self.helpers.pushed.insert(serial.to_string());
-                    self.log(
-                        LogLevel::Ok,
-                        format!("设备端 helper 已推送到 {serial}（{len} 字节，图标/锁定/主屏守护共用）"),
-                    );
-                }
-                Err(e) => {
-                    self.log(
-                        LogLevel::Warn,
-                        format!("设备端 helper 推送失败（{e}），虚拟屏锁定改用 PC 端 dumpsys 守护兜底"),
-                    );
-                    return;
-                }
-            }
+    /// Start the on-device lock helper for a bound virtual card.
+    /// ALL of it (dex push, allow-list push, guard spawn, lock
+    /// spawn) runs on a background thread: round 13 did the
+    /// pushes synchronously inside tick, so the first virtual
+    /// launch froze the main window for the whole adb round
+    /// trip (push + stat verify + allow push). The resident
+    /// processes come back via UiEvent::HelperReady for UI
+    /// ownership. On failure the dumpsys guard remains fallback.
+    pub(super) fn spawn_helper_lock(&mut self, card_id: u64, display_id: u32) {
+        if self.helpers.locks.contains_key(&card_id)
+            || !self.pin.helper_pending.insert(card_id)
+        {
+            return;
         }
+        let Some(card) = self.cfg.cards.iter().find(|c| c.id == card_id).cloned()
+        else {
+            self.pin.helper_pending.remove(&card_id);
+            return;
+        };
+        let Some(package) = card.package.clone() else {
+            self.pin.helper_pending.remove(&card_id);
+            return;
+        };
+        let serial = card.serial.clone();
+        let already_pushed = self.helpers.pushed.contains(&serial);
+        let guard_alive = self
+            .helpers
+            .guards
+            .get_mut(&serial)
+            .map(|p| p.is_alive())
+            .unwrap_or(false);
         // Allow-list = packages currently cast on this device.
         let mut pkgs: Vec<String> = self
             .cfg
@@ -700,101 +739,97 @@ impl AppView {
         pkgs.sort();
         pkgs.dedup();
         let allow = pkgs.join(",");
-        if self.helpers.allow_written.get(serial) != Some(&allow) {
-            if self
-                .adb
-                .push_bytes(serial, helper::ALLOW_REMOTE, allow.as_bytes())
-                .is_ok()
-            {
-                self.helpers
-                    .allow_written
-                    .insert(serial.to_string(), allow);
+        let allow_stale =
+            self.helpers.allow_written.get(&serial) != Some(&allow);
+        let adb = Adb::new(self.runtime.adb.clone());
+        let adb_exe = self.runtime.adb.clone();
+        let tx = self.tx.clone();
+        let log_tx = self.proc_log_tx.clone();
+        std::thread::spawn(move || {
+            let mut logs: Vec<(LogLevel, String)> = Vec::new();
+            let mut outcome = HelperOutcome {
+                card_id,
+                serial: serial.clone(),
+                pushed: already_pushed,
+                allow_written: None,
+                lock: None,
+                guard: None,
+                logs: Vec::new(),
+            };
+            if !already_pushed {
+                match helper::push_helper(&adb, &serial) {
+                    Ok(len) => {
+                        outcome.pushed = true;
+                        logs.push((LogLevel::Ok, format!(
+                            "设备端 helper 已推送到 {serial}（{len} 字节，图标/锁定/主屏守护共用）"
+                        )));
+                    }
+                    Err(e) => {
+                        logs.push((LogLevel::Warn, format!(
+                            "设备端 helper 推送失败（{e}），虚拟屏锁定改用 PC 端 dumpsys 守护兜底"
+                        )));
+                        outcome.logs = logs;
+                        let _ = tx.send(UiEvent::HelperReady(outcome));
+                        return;
+                    }
+                }
             }
-        }
-        let alive = self
-            .helpers
-            .guards
-            .get_mut(serial)
-            .map(|p| p.is_alive())
-            .unwrap_or(false);
-        if !alive && !pkgs.is_empty() {
-            let (log_tx, _) = (self.proc_log_tx.clone(), ());
+            if allow_stale
+                && adb
+                    .push_bytes(&serial, helper::ALLOW_REMOTE, allow.as_bytes())
+                    .is_ok()
+            {
+                outcome.allow_written = Some(allow.clone());
+            }
+            if !guard_alive && !pkgs.is_empty() {
+                match helper::spawn_helper(
+                    &adb_exe,
+                    &serial,
+                    &["guard".into(), helper::ALLOW_REMOTE.into()],
+                    0,
+                    log_tx.clone(),
+                ) {
+                    Ok(proc) => {
+                        outcome.guard = Some(proc);
+                        logs.push((LogLevel::Ok, format!(
+                            "主屏守护已启动（{serial}，放行投屏 App：{}）",
+                            pkgs.join(", ")
+                        )));
+                    }
+                    Err(e) => logs.push((LogLevel::Warn, e)),
+                }
+            }
             match helper::spawn_helper(
-                &self.runtime.adb,
-                serial,
-                &["guard".into(), helper::ALLOW_REMOTE.into()],
-                0,
+                &adb_exe,
+                &serial,
+                &["lock".into(), package.clone(), display_id.to_string()],
+                card_id,
                 log_tx,
             ) {
                 Ok(proc) => {
-                    self.helpers.guards.insert(serial.to_string(), proc);
-                    self.log(
-                        LogLevel::Ok,
-                        format!("主屏守护已启动（{serial}，放行投屏 App：{}）", pkgs.join(", ")),
-                    );
-                }
-                Err(e) => self.log(LogLevel::Warn, e),
-            }
-        }
-    }
-
-    /// Start the on-device lock helper for a bound virtual card.
-    /// On failure the dumpsys guard remains the fallback.
-    pub(super) fn spawn_helper_lock(&mut self, card_id: u64, display_id: u32) {
-        if self.helpers.locks.contains_key(&card_id) {
-            return;
-        }
-        let Some(card) = self.cfg.cards.iter().find(|c| c.id == card_id).cloned()
-        else {
-            return;
-        };
-        let Some(package) = card.package.clone() else {
-            return;
-        };
-        self.ensure_helper_guard(&card.serial);
-        if !self.helpers.pushed.contains(&card.serial) {
-            return; // push failed; dumpsys fallback already logged
-        }
-        match helper::spawn_helper(
-            &self.runtime.adb,
-            &card.serial,
-            &[
-                "lock".into(),
-                package.clone(),
-                display_id.to_string(),
-            ],
-            card_id,
-            self.proc_log_tx.clone(),
-        ) {
-            Ok(proc) => {
-                self.helpers.locks.insert(card_id, proc);
-                self.log(
-                    LogLevel::Ok,
-                    format!(
+                    outcome.lock = Some(proc);
+                    logs.push((LogLevel::Ok, format!(
                         "{package} 设备端锁定已启动（display {display_id}，事件驱动挪回，无黑屏拉回）"
-                    ),
-                );
+                    )));
+                }
+                Err(e) => logs.push((LogLevel::Warn, format!(
+                    "{e}；虚拟屏锁定改用 PC 端 dumpsys 守护兜底"
+                ))),
             }
-            Err(e) => self.log(
-                LogLevel::Warn,
-                format!("{e}；虚拟屏锁定改用 PC 端 dumpsys 守护兜底"),
-            ),
-        }
+            outcome.logs = logs;
+            let _ = tx.send(UiEvent::HelperReady(outcome));
+        });
     }
 
-    /// Background: identify the new virtual display, bind it to the
-    /// card immediately, and pull the app onto it if it landed
-    /// elsewhere. Identification prefers the fresh display the app's
-    /// task actually lives on (concurrent launches / system displays
-    /// made the old "max fresh id" pick wrong), then a single fresh
-    /// candidate, then the app task's non-zero display (reused id /
-    /// unparsable `dumpsys activity displays` on some ROMs).
+    /// Background fallback identification (primary path is the
+    /// display id in scrcpy stdout): bind the app task's own
+    /// non-zero display not owned by another card, pull stray
+    /// tasks onto it. One dumpsys per poll, no display-list dump.
     pub(super) fn spawn_display_pin(
         &mut self,
         card_id: u64,
         serial: String,
         package: String,
-        before: Option<HashSet<u32>>,
         taken: HashSet<u32>,
     ) {
         let allow_force_restart = self.cfg.pin_force_restart;
@@ -803,53 +838,16 @@ impl AppView {
         std::thread::spawn(move || {
             // ~150ms polls for up to ~15s: bind as soon as the
             // display exists (tighter binding = less jump window).
-            for attempt in 0..100 {
+            for _attempt in 0..100 {
                 std::thread::sleep(Duration::from_millis(150));
-                let now = display_pin::list_display_ids(&adb, &serial);
                 let Some(tasks) = display_pin::fetch_tasks(&adb, &serial) else {
                     continue; // incomplete dump: retry, never guess
                 };
-                let app_displays: Vec<u32> = tasks
+                let chosen = tasks
                     .iter()
                     .filter(|t| t.package == package && t.display_id != 0)
                     .map(|t| t.display_id)
-                    .collect();
-                // Fresh diff only when both snapshots are complete;
-                // a failed before-snapshot must not make every
-                // existing display look newly created.
-                let fresh: Vec<u32> = match (&before, &now) {
-                    (Some(before), Some(now)) => now
-                        .difference(before)
-                        .copied()
-                        .filter(|id| *id != 0 && !taken.contains(id))
-                        .collect(),
-                    _ => Vec::new(),
-                };
-                let chosen = fresh
-                    .iter()
-                    .find(|id| app_displays.contains(id))
-                    .copied()
-                    .or_else(|| {
-                        // Single fresh candidate: bind even before
-                        // the app task appears on it.
-                        if fresh.len() == 1 && attempt >= 3 {
-                            Some(fresh[0])
-                        } else {
-                            None
-                        }
-                    })
-                    .or_else(|| {
-                        // Fallback after ~2s: the app task's own
-                        // non-zero display not owned by another card.
-                        if attempt >= 7 {
-                            app_displays
-                                .iter()
-                                .find(|id| !taken.contains(id))
-                                .copied()
-                        } else {
-                            None
-                        }
-                    });
+                    .find(|id| !taken.contains(id));
                 let Some(display_id) = chosen else {
                     continue;
                 };
@@ -1634,11 +1632,20 @@ impl AppView {
 
     // ---------- tick ----------
     pub(super) fn tick(&mut self) {
+        let tick_started = std::time::Instant::now();
         self.tick_count += 1;
-        while let Ok(event) = self.rx.try_recv() {
-            self.handle_event(event);
+        // Cap per-tick draining: a log-spamming child must not
+        // starve rendering; leftovers drain next tick (500ms).
+        for _ in 0..200 {
+            match self.rx.try_recv() {
+                Ok(event) => self.handle_event(event),
+                Err(_) => break,
+            }
         }
-        while let Ok((card_id, line)) = self.proc_log_rx.try_recv() {
+        for _ in 0..200 {
+            let Ok((card_id, line)) = self.proc_log_rx.try_recv() else {
+                break;
+            };
             let title = self
                 .cfg
                 .cards
@@ -1733,6 +1740,27 @@ impl AppView {
         // immediately, no session-appears-late problem.
         if self.dirty_config && self.tick_count % 4 == 0 {
             self.save_config();
+        }
+        // Watchdog: a tick over 100ms means something synchronous
+        // crept back onto the UI thread. Log it (deduped to once
+        // per 10s) so freezes are diagnosable from the log alone.
+        let elapsed = tick_started.elapsed();
+        if elapsed > Duration::from_millis(100) {
+            let now = std::time::Instant::now();
+            let due = self
+                .tick_warn_at
+                .map(|at| now.duration_since(at) > Duration::from_secs(10))
+                .unwrap_or(true);
+            if due {
+                self.tick_warn_at = Some(now);
+                self.log(
+                    LogLevel::Warn,
+                    format!(
+                        "看门狗：UI tick 耗时 {}ms（阈值 100ms），界面可能短暂卡顿；若频繁出现请复制日志反馈",
+                        elapsed.as_millis()
+                    ),
+                );
+            }
         }
     }
 
@@ -1983,6 +2011,44 @@ impl AppView {
                         if is_error { LogLevel::Warn } else { LogLevel::Ok },
                         message,
                     );
+                }
+            }
+            UiEvent::HelperReady(outcome) => {
+                self.pin.helper_pending.remove(&outcome.card_id);
+                for (level, text) in outcome.logs {
+                    self.log(level, text);
+                }
+                if outcome.pushed {
+                    self.helpers.pushed.insert(outcome.serial.clone());
+                }
+                if let Some(allow) = outcome.allow_written {
+                    self.helpers
+                        .allow_written
+                        .insert(outcome.serial.clone(), allow);
+                }
+                if let Some(guard) = outcome.guard {
+                    // A guard may have been started meanwhile.
+                    self.helpers
+                        .guards
+                        .entry(outcome.serial.clone())
+                        .or_insert(guard);
+                }
+                if let Some(lock) = outcome.lock {
+                    if self.procs.pid_of(outcome.card_id).is_some()
+                        && !self.helpers.locks.contains_key(&outcome.card_id)
+                    {
+                        self.helpers.locks.insert(outcome.card_id, lock);
+                    }
+                    // else: card stopped while setup ran; dropping
+                    // the HelperProc kills the resident helper.
+                }
+            }
+            UiEvent::SwEncoderFound(card_id, key, found) => {
+                self.sw_lookup_pending.remove(&key);
+                self.sw_encoder_cache.insert(key, found);
+                // Retry the queued start now the lookup is cached.
+                if self.procs.pid_of(card_id).is_none() {
+                    self.start_card(card_id);
                 }
             }
             UiEvent::PinIdentification(card_id, package, identified) => {

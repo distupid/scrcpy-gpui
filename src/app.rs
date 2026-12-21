@@ -80,7 +80,6 @@ fn now_hms() -> String {
 pub struct AppView {
     cfg: AppConfig,
     runtime: Runtime,
-    adb: Adb,
     procs: ProcessManager,
     device: DeviceState,
     app_list: AppListState,
@@ -104,4 +103,10 @@ pub struct AppView {
     helpers: helper::HelperManager,
     /// serial|codec -> software encoder name (None = none found).
     sw_encoder_cache: HashMap<String, Option<String>>,
+    /// serial|codec lookups running in background (UI never
+    /// runs --list-encoders synchronously).
+    sw_lookup_pending: HashSet<String>,
+    /// Watchdog: last tick duration over threshold already
+    /// logged at (dedupe), and worst tick seen this session.
+    tick_warn_at: Option<std::time::Instant>,
 }

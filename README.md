@@ -434,6 +434,20 @@ try_read 非阻塞、钩子每 60 秒主动重装防系统超时静默摘除、
 CRLF、截断、RESUMED 前台）、图标协议噪声/截断/错版本、位置
 表 upsert、配置迁移/损坏回退/不可写回退（全仓 34 个测试）。
 
+第十三轮（学参考实现思路重写）：锁定改设备端 helper
+（事件监听+反射 moveRootTaskToDisplay，display id 从 scrcpy
+stdout 拿）+主屏守护，dumpsys 降兜底；编码器超 2 路切软件
+编码不排队；音量改手机端 media volume，删 WASAPI；去全局
+鼠标钩子改 SetWinEventHook。
+
+第十四轮（虚拟屏启动后主程序无响应修复）：根因是启动路径在
+UI 线程同步跑 adb——启动前 dumpsys 快照、tick 内 helper dex
+推送+allow 推送、超限时同步 --list-encoders、monkey 同步
+启动、stop 同步 wait。全部改后台线程+事件回 UI；tick 日志
+排水限流 200 条/拍；加看门狗（tick >100ms 写日志，10 秒
+去重）；位置采样改一 tick 一次桌面快照；删识别死分支。
+未验证：真机是否还无响应，看门狗日志会给出 tick 耗时证据。
+
 ## 验证标准（诚实版）
 
 `cargo check` 零警告只证明类型检查通过，不证明程序能在
