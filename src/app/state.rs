@@ -124,6 +124,10 @@ pub(super) struct PinState {
     /// failure, so a ROM that refuses every mechanism is retried
     /// every ~5s instead of spamming dumpsys/log every guard tick.
     pub(super) pin_cooldown: HashMap<u64, std::time::Instant>,
+    /// Consecutive pull-back failures per card, for exponential
+    /// cooldown backoff (5s -> 10s -> 20s -> 40s -> 60s cap)
+    /// instead of hammering a refusing ROM every 5s forever.
+    pub(super) pin_failures: HashMap<u64, u32>,
     /// Consecutive dumpsys identification failures per card and
     /// whether the user has already been warned about this streak.
     pub(super) identification: IdentificationFailures,

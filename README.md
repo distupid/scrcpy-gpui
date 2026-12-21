@@ -25,7 +25,7 @@ scrcpy 也要从磁盘读 `scrcpy-server` 推送），运行时临时解压到
 |---|---|
 | 顶栏：logo、标题、版本号（Cargo.toml version）、全局音量+锁定（可拖动滑杆）、启动/关闭主屏幕（状态同步切换）、修改默认参数（模态弹窗） | `src/app/render.rs::render_header`，分段式滑杆 `slider()` |
 | 左栏 232px：USB/WiFi 页签、设备卡、刷新、WiFi 连接/无线调试、设备信息（总内存/存储/size/density） | `render_left` / `render_usb_tab` / `render_wifi_tab` |
-| 中间：已安装的App（搜索、状态图例、放大条目卡片） | `render_apps` / `render_app_cell`，单击选中、双击新虚拟屏启动（无动作按钮），状态徽标+内存数值（如 256 MB，无「内存」文字），右上角 📌 置顶按钮（置顶优先于运行中/最近使用，存注册表），条目响应式网格拉伸填满容器宽度、四周等距 |
+| 中间：已安装的App（搜索、状态图例、放大条目卡片） | `render_apps` / `render_app_cell`，单击选中（边框指示，无打勾图标）、双击新虚拟屏启动；运行中条目右上角 📌 左侧有仅图标的 ■ 终止按钮（停投屏释放编码器+force-stop，点击不触发选中/启动），状态徽标+内存数值（如 256 MB，无「内存」文字），右上角 📌 置顶按钮（置顶优先于运行中/最近使用，存注册表），条目响应式网格拉伸填满容器宽度、四周等距 |
 | 右栏 300px：当前启动App任务列表 | `render_right_tasks`，运行/排队窗口 + 外部启动的任务，单击选中/窗口置前、双击终止并从列表移除 |
 | 底部：日志/adb shell 两标签，向上折叠展开高度=窗口 1/3 + 状态栏（投屏窗口/编码器/音量统计）；adb shell 窗口可向指定设备发送命令并显示输出 | `render_footer`，日志行点击复制；日志区「复制日志」复制纯文本到剪贴板，不建文件 |
 | 无边框弹出窗口（原型模拟层） | 真实 scrcpy `--window-borderless` 原生窗口；位置/置顶由 `src/window_state.rs` Win32 跟踪 |
@@ -66,9 +66,13 @@ GPUI 无原生 range/text input：滑杆用 20 段定位 + 按住拖动跨段更
   `app_process` 调 PackageManager 导出全部非系统 App 的系统渲染
   图标（自适应/主题图标原样，192×192 PNG 经 stdout 二进制协议
   回传内存），用完删除手机临时 dex。推送结果/退出码/stdout
-  字节数/图标数/stderr 尾行都写日志，失败原因可见。dex 漏掉的走回退：`pm path` →
-  `adb exec-out cat` 把 APK 流式读入内存解 zip 提取（含自适应
-  前景/背景合成）。图标只做会话内内存缓存。
+  字节数/图标数/stderr 尾行都写日志，失败原因可见。dex/APK 双路径
+  保留、确保图标出来：dex 漏掉的走强回退：`pm path` →
+  `adb exec-out cat` 把 APK（base+split）流式读入内存解 zip 提取，
+  优先级 round > launcher > 自适应前景/背景合成（72/108 裁剪）>
+  其他 launcher 位图，同层按密度目录序（xxxhdpi 最高）选，
+  统一规范化 192×192；再漏的保留首字母占位。图标只做会话内
+  内存 HashMap 缓存。
 - **无边框**：虚拟屏与主屏幕镜像都带 `--window-borderless`（去掉
   Windows 标题栏，`params.borderless` 在顶栏「修改默认参数」弹窗可改）。无标题栏
   操作：移动 Alt+左键拖动（scrcpy 原生）、缩放拖边缘、全屏 Alt+f、
@@ -159,7 +163,7 @@ zip SHA256 `c605b06a5875f54dcceecc499dcee0eca0e3102ecfacf738660c12dbcbdc78d4`，
 1. 指定设备后点中间「获取已安装的App」（`pm list packages -3` +
    名称/图标，图标内存缓存）。左栏底部显示设备总内存/存储/
    屏幕 size（`wm size`）/density（`wm density`）。
-2. 搜索过滤，单击选中、双击在新虚拟屏启动（条目无动作按钮）。
+2. 搜索过滤，单击选中、双击在新虚拟屏启动；运行中条目有仅图标的 ■ 终止按钮。
    每条目显示状态徽标（未运行/主屏运行中/虚拟屏运行中·display N/
    排队等待编码器/运行中·后台），运行中的显示内存数值徽标
    （如「256 MB」，RSS 约 3 秒刷新，无「内存」文字）。
@@ -293,18 +297,23 @@ display 0。Android 没有给 shell「把任务锁死在某块屏」的 API，�
    `state=RESUMED`）落在虚拟屏之外就算跳转——包括 App 在主屏
    新开第二个任务、旧任务还留在虚拟屏的情况（旧版只看「有任务
    在虚拟屏」就判定正常，这是实测仍跳转的主因之一）。拉回按强
-   到弱：`cmd activity move-task-to-display` 等 → `am start
-   --display <id> -f FLAG_ACTIVITY_NEW_TASK -n <launcher>` →
-   `am start --display` → `cmd activity start-activity --display`
-   → `monkey --display`，全部是无损拉回（不杀进程、不重置
-   播放状态），逐个移动跳走的任务。**「重启到虚拟屏」
+   到弱：`cmd activity display move-stack <rootTaskId> <displayId>`
+   （AOSP 真实存在的无损换屏，root 由 `cmd activity stack list`
+   解析；全部跳走的 root 先一起移动、只校验一次）→
+   `cmd activity stack move-task` 塞回虚拟屏已有 root →
+   `am start --display` → `+CLEAR_TOP` 变体（可能清上层栈，日志
+   明示）。旧版用的 `move-task-to-display`/`monkey --display`
+   拼写在 AOSP 不存在、必然 unknown command，已删除（那是黑屏
+   久、拉回靠 am start 碰运气的主因）。被 ROM 拒绝的手段本会话
+   不再重试（per-serial 负缓存），上次校验成功的手段优先；
+   launcher 组件延后到 am start 兜底才解析并缓存，不占黑屏期。**「重启到虚拟屏」
    （force-stop 重拉）不是常规拉回手段**：默认禁用，只有用户在
    「修改默认参数」里显式开启强制重启最后手段、无损手段全部
    校验无效时才执行，日志明示。**每种手段都回读任务列表校验**
    是否真的落回虚拟屏才算成功：不少 ROM 接受 `am start --display`
    却把已有任务在主屏重新置前，旧版不校验、日志误报「已拉回」
    而 App 还在主屏（另一主因）。每次跳转与拉回结果都写日志；
-   校验失败约 5 秒后重试，不刷屏。虚拟屏 id 消失（scrcpy 重建）
+   校验失败冷却指数退避重试（5→10→20→40→60 秒封顶），不刷屏；日志记耗时与逐手段尝试/拒绝原因。虚拟屏 id 消失（scrcpy 重建）
    且 App 在其他虚拟屏时守护自动重新绑定。若连续 5 次守护
    轮询都未能在 dumpsys 中识别到该 App 的任务（ROM 格式
    漂移/adb 失败/App 已在虚拟屏内退出），日志明确提示并

@@ -140,6 +140,7 @@ pub fn fetch_user_apps(
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Layer {
+    Round,
     Full,
     Foreground,
     Background,
@@ -159,7 +160,9 @@ fn classify(entry_name: &str) -> Option<Layer> {
         .strip_suffix(".png")
         .or_else(|| file.strip_suffix(".webp"))
         .unwrap_or(file);
-    Some(if stem == "ic_launcher" || stem == "ic_launcher_round" {
+    Some(if stem == "ic_launcher_round" {
+        Layer::Round
+    } else if stem == "ic_launcher" {
         Layer::Full
     } else if stem.ends_with("_foreground") {
         Layer::Foreground
@@ -168,6 +171,47 @@ fn classify(entry_name: &str) -> Option<Layer> {
     } else {
         Layer::Other
     })
+}
+
+/// Density-directory rank: explicit order (xxxhdpi highest)
+/// instead of guessing from compressed file size, which a
+/// detailed low-density PNG can win over a flat high-density one.
+fn density_rank(entry_name: &str) -> u32 {
+    let name = entry_name.to_ascii_lowercase();
+    for (tag, rank) in [
+        ("xxxhdpi", 6),
+        ("xxhdpi", 5),
+        ("xhdpi", 4),
+        ("hdpi", 3),
+        ("mdpi", 2),
+        ("ldpi", 1),
+        ("anydpi", 0),
+    ] {
+        if name.contains(tag) {
+            return rank;
+        }
+    }
+    0
+}
+
+/// Normalize an extracted icon to a fixed 192x192 PNG (same size
+/// the dex route returns), so the UI never rescales per-app and
+/// the memory cache holds uniform images. Undecodable bytes are
+/// passed through raw rather than dropped.
+fn normalize_icon(bytes: Vec<u8>, entry_name: &str) -> Arc<Image> {
+    if let Ok(img) = image::load_from_memory(&bytes) {
+        let resized = image::imageops::resize(
+            &img.to_rgba8(),
+            192,
+            192,
+            image::imageops::FilterType::Triangle,
+        );
+        let mut png = Cursor::new(Vec::new());
+        if resized.write_to(&mut png, image::ImageFormat::Png).is_ok() {
+            return Arc::new(Image::from_bytes(ImageFormat::PNG, png.into_inner()));
+        }
+    }
+    raster_image(bytes, entry_name)
 }
 
 fn read_entry(zip: &mut zip::ZipArchive<Cursor<&[u8]>>, index: usize) -> Option<Vec<u8>> {
@@ -213,6 +257,12 @@ fn composite_adaptive(fg: &[u8], bg: Option<&[u8]>) -> Option<Arc<Image>> {
         h.saturating_sub(inset_y * 2).max(1),
     )
     .to_image();
+    let cropped = image::imageops::resize(
+        &cropped,
+        192,
+        192,
+        image::imageops::FilterType::Triangle,
+    );
     let mut png = Cursor::new(Vec::new());
     cropped
         .write_to(&mut png, image::ImageFormat::Png)
@@ -226,42 +276,48 @@ fn composite_adaptive(fg: &[u8], bg: Option<&[u8]>) -> Option<Arc<Image>> {
 /// Extract a launcher icon from APK bytes held in memory.
 fn extract_icon_from_apk(apk: &[u8]) -> Option<Arc<Image>> {
     let mut zip = zip::ZipArchive::new(Cursor::new(apk)).ok()?;
-    // Largest entry per layer (highest density wins by size).
-    let mut best: HashMap<&'static str, (u64, usize, String)> = HashMap::new();
+    // Best entry per layer: density directory first
+    // (xxxhdpi > xxhdpi > ... > anydpi), file size as tiebreak.
+    let mut best: HashMap<&'static str, (u32, u64, usize, String)> = HashMap::new();
     for i in 0..zip.len() {
         let Ok(entry) = zip.by_index(i) else { continue };
         let Some(layer) = classify(entry.name()) else {
             continue;
         };
         let key = match layer {
+            Layer::Round => "round",
             Layer::Full => "full",
             Layer::Foreground => "fg",
             Layer::Background => "bg",
             Layer::Other => "other",
         };
         let size = entry.size();
+        let rank = density_rank(entry.name());
         let name = entry.name().to_string();
-        let slot = best.entry(key).or_insert((0, i, name.clone()));
-        if size > slot.0 {
-            *slot = (size, i, name);
+        let slot = best.entry(key).or_insert((0, 0, i, name.clone()));
+        if (rank, size) > (slot.0, slot.1) {
+            *slot = (rank, size, i, name);
         }
     }
-    if let Some((_, index, name)) = best.get("full") {
-        let bytes = read_entry(&mut zip, *index)?;
-        return Some(raster_image(bytes, name));
+    // Priority: round > launcher > adaptive composite > other.
+    for key in ["round", "full"] {
+        if let Some((_, _, index, name)) = best.get(key) {
+            let bytes = read_entry(&mut zip, *index)?;
+            return Some(normalize_icon(bytes, name));
+        }
     }
-    if let Some((_, fg_index, _)) = best.get("fg") {
+    if let Some((_, _, fg_index, _)) = best.get("fg") {
         let fg = read_entry(&mut zip, *fg_index)?;
         let bg = best
             .get("bg")
-            .and_then(|(_, bg_index, _)| read_entry(&mut zip, *bg_index));
+            .and_then(|(_, _, bg_index, _)| read_entry(&mut zip, *bg_index));
         if let Some(icon) = composite_adaptive(&fg, bg.as_deref()) {
             return Some(icon);
         }
     }
-    if let Some((_, index, name)) = best.get("other") {
+    if let Some((_, _, index, name)) = best.get("other") {
         let bytes = read_entry(&mut zip, *index)?;
-        return Some(raster_image(bytes, name));
+        return Some(normalize_icon(bytes, name));
     }
     None
 }
@@ -612,8 +668,8 @@ mod tests {
         fg_img.write_to(&mut fg, image::ImageFormat::Png).unwrap();
         let icon = composite_adaptive(&fg.into_inner(), Some(&bg)).expect("composite");
         let decoded = image::load_from_memory(&icon.bytes).unwrap().to_rgba8();
-        assert_eq!(decoded.dimensions(), (72, 72));
-        assert_eq!(decoded.get_pixel(36, 36).0, [0, 255, 0, 255]);
+        assert_eq!(decoded.dimensions(), (192, 192)); // 72/108 crop, normalized to 192
+        assert_eq!(decoded.get_pixel(96, 96).0, [0, 255, 0, 255]);
         assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 0, 255]);
     }
 
@@ -632,6 +688,25 @@ mod tests {
             Some(Layer::Background)
         );
         assert_eq!(classify("res/mipmap/ic_launcher.xml"), None);
+        assert_eq!(
+            classify("res/mipmap-xxxhdpi/ic_launcher_round.png"),
+            Some(Layer::Round)
+        );
+        assert!(
+            density_rank("res/mipmap-xxxhdpi/ic_launcher.png")
+                > density_rank("res/mipmap-mdpi/ic_launcher.png")
+        );
+        assert!(
+            density_rank("res/mipmap-hdpi/ic_launcher.png")
+                > density_rank("res/mipmap-anydpi-v26/ic_launcher.png")
+        );
+    }
+
+    #[test]
+    fn normalize_icon_is_192_square() {
+        let icon = normalize_icon(png_bytes(48, 48, [255, 0, 0, 255]), "ic_launcher.png");
+        let img = image::load_from_memory(&icon.bytes).unwrap().to_rgba8();
+        assert_eq!(img.dimensions(), (192, 192));
     }
 
     #[test]

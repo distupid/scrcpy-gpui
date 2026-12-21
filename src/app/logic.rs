@@ -656,7 +656,7 @@ impl AppView {
         card_id: u64,
         serial: String,
         package: String,
-        before: HashSet<u32>,
+        before: Option<HashSet<u32>>,
         taken: HashSet<u32>,
     ) {
         let allow_force_restart = self.cfg.pin_force_restart;
@@ -668,17 +668,25 @@ impl AppView {
             for attempt in 0..100 {
                 std::thread::sleep(Duration::from_millis(150));
                 let now = display_pin::list_display_ids(&adb, &serial);
-                let tasks = display_pin::fetch_tasks(&adb, &serial);
+                let Some(tasks) = display_pin::fetch_tasks(&adb, &serial) else {
+                    continue; // incomplete dump: retry, never guess
+                };
                 let app_displays: Vec<u32> = tasks
                     .iter()
                     .filter(|t| t.package == package && t.display_id != 0)
                     .map(|t| t.display_id)
                     .collect();
-                let fresh: Vec<u32> = now
-                    .difference(&before)
-                    .copied()
-                    .filter(|id| *id != 0 && !taken.contains(id))
-                    .collect();
+                // Fresh diff only when both snapshots are complete;
+                // a failed before-snapshot must not make every
+                // existing display look newly created.
+                let fresh: Vec<u32> = match (&before, &now) {
+                    (Some(before), Some(now)) => now
+                        .difference(before)
+                        .copied()
+                        .filter(|id| *id != 0 && !taken.contains(id))
+                        .collect(),
+                    _ => Vec::new(),
+                };
                 let chosen = fresh
                     .iter()
                     .find(|id| app_displays.contains(id))
@@ -813,8 +821,27 @@ impl AppView {
             serials.sort();
             serials.dedup();
             for serial in serials {
-                let display_ids = display_pin::list_display_ids(&adb, &serial);
-                let tasks = display_pin::fetch_tasks(&adb, &serial);
+                // Tasks first: the displays dump is only needed
+                // when a jump / vanished display is suspected, so
+                // the common still-pinned poll costs one dumpsys,
+                // halving detection latency.
+                let Some(tasks) = display_pin::fetch_tasks(&adb, &serial) else {
+                    // Incomplete dump (adb/permission/truncation):
+                    // count as identification failure, never as
+                    // "app exited / still pinned".
+                    for (card_id, _, package, _) in
+                        targets.iter().filter(|t| t.1 == serial)
+                    {
+                        let _ = tx.send(UiEvent::PinIdentification(
+                            *card_id,
+                            package.clone(),
+                            false,
+                        ));
+                    }
+                    continue;
+                };
+                let mut display_ids: Option<Option<std::collections::HashSet<u32>>> =
+                    None;
                 for (card_id, _, package, display_id) in
                     targets.iter().filter(|t| t.1 == serial)
                 {
@@ -839,7 +866,28 @@ impl AppView {
                     // non-zero display: rebind instead of pulling
                     // back to a dead display forever. Only trust a
                     // non-empty id list that contains display 0.
-                    if display_ids.contains(&0) && !display_ids.contains(display_id) {
+                    let occupied: HashSet<u32> = targets
+                        .iter()
+                        .filter(|t| t.0 != *card_id)
+                        .map(|t| t.3)
+                        .collect();
+                    let stray = display_pin::stray_tasks_excluding(
+                        &tasks,
+                        package,
+                        *display_id,
+                        &occupied,
+                    );
+                    if stray.is_empty() {
+                        continue; // still pinned
+                    }
+                    let display_ids = display_ids.get_or_insert_with(|| {
+                        display_pin::list_display_ids(&adb, &serial)
+                    });
+                    if display_ids
+                        .as_ref()
+                        .map(|ids| ids.contains(&0) && !ids.contains(display_id))
+                        .unwrap_or(false)
+                    {
                         if let Some(other) = mine
                             .iter()
                             .find(|t| t.display_id != 0 && t.is_foreground())
@@ -864,10 +912,6 @@ impl AppView {
                             true,
                         ));
                         continue;
-                    }
-                    let stray = display_pin::stray_tasks(&tasks, package, *display_id);
-                    if stray.is_empty() {
-                        continue; // still pinned
                     }
                     let from: Vec<String> = {
                         let mut v: Vec<u32> = stray.iter().map(|t| t.display_id).collect();
@@ -900,7 +944,7 @@ impl AppView {
                             let _ = tx.send(UiEvent::PinLog(
                                 Some(*card_id),
                                 format!(
-                                    "检测到 {package} 跳到 display {}，拉回失败：{e}（约 5 秒后重试）",
+                                    "检测到 {package} 跳到 display {}，拉回失败：{e}（冷却退避后重试）",
                                     from.join("/")
                                 ),
                                 true,
@@ -919,6 +963,7 @@ impl AppView {
         self.capture_card_position(card_id);
         self.pin.pinned_displays.remove(&card_id);
         self.pin.pin_cooldown.remove(&card_id);
+        self.pin.pin_failures.remove(&card_id);
         self.pin.identification.forget(card_id);
         if let Some(card) = self.cfg.cards.iter_mut().find(|c| c.id == card_id) {
             card.encoder_queued = false;
@@ -1443,6 +1488,7 @@ impl AppView {
         std::thread::spawn(move || {
             let running = display_pin::running_packages(&adb, &serial);
             let tasks = display_pin::fetch_tasks(&adb, &serial)
+                .unwrap_or_default()
                 .into_iter()
                 .map(|t| (t.package, t.display_id))
                 .collect();
@@ -1477,6 +1523,7 @@ impl AppView {
         for card_id in exited {
             self.pin.pinned_displays.remove(&card_id);
             self.pin.pin_cooldown.remove(&card_id);
+            self.pin.pin_failures.remove(&card_id);
             self.pin.identification.forget(card_id);
             if let Some(title) = self
                 .cfg
@@ -1531,7 +1578,7 @@ impl AppView {
             self.refresh_running_apps();
         }
         // Re-apply locked volume periodically (sessions appear late).
-        if self.cfg.volume_locked && self.tick_count % 10 == 0 {
+        if self.cfg.volume_locked && self.tick_count % 5 == 0 { // ~2.5s retry until the audio session exists
             for id in self.procs.running_ids() {
                 self.apply_volume_to(id);
             }
@@ -1769,12 +1816,18 @@ impl AppView {
                 } else {
                     if let Some(id) = card_id {
                         if is_error {
+                            let failures =
+                                self.pin.pin_failures.entry(id).or_insert(0);
+                            *failures += 1;
+                            let backoff = (5u64 << (*failures - 1).min(4)).min(60);
                             self.pin.pin_cooldown.insert(
                                 id,
-                                std::time::Instant::now() + Duration::from_secs(5),
+                                std::time::Instant::now()
+                                    + Duration::from_secs(backoff),
                             );
                         } else {
                             self.pin.pin_cooldown.remove(&id);
+                            self.pin.pin_failures.remove(&id);
                         }
                     }
                     self.log(

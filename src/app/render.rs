@@ -739,8 +739,9 @@ impl AppView {
 
     /// One enlarged app entry: big icon, name/package, status badge.
     /// Single-click selects, double-click launches on a new virtual
-    /// display (the four action buttons were removed; termination
-    /// lives in the right-hand task list).
+    /// display. Selected state is border/background only (no ✓);
+    /// while running, an icon-only ■ terminate button sits left
+    /// of the pin at the top-right corner.
     fn render_app_cell(&mut self, cx: &mut Context<Self>, app: &UserApp) -> Div {
         let selected = self.app_list.selected_app.as_deref() == Some(app.package.as_str());
         let pinned_app = self.cfg.pinned_apps.iter().any(|p| p == &app.package);
@@ -749,6 +750,7 @@ impl AppView {
             self.app_status(&app.package);
         let package = app.package.clone();
         let pin_package = app.package.clone();
+        let term_package = app.package.clone();
         div()
             // No fixed width: the grid column (minmax(0, 1fr))
             // stretches the card to fill its share of the container.
@@ -815,8 +817,10 @@ impl AppView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            // Reserve the top-right corner for the pin button.
-                            .pr(px(28.))
+                            // Reserve the top-right corner for the
+                            // pin (and, while running, terminate)
+                            // icon buttons.
+                            .pr(px(if running { 56. } else { 28. }))
                             .child(
                                 div()
                                     .flex()
@@ -831,15 +835,6 @@ impl AppView {
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child(app.name.clone()),
                                     )
-                                    .when(selected, |d| {
-                                        d.child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(px(15.))
-                                                .text_color(rgb(ACCENT))
-                                                .child("✓"),
-                                        )
-                                    }),
                             )
                             .child(
                                 div()
@@ -893,6 +888,43 @@ impl AppView {
                             ),
                     ),
             )
+            // Terminate: icon-only button left of the pin, only
+            // while running. Stops the app's scrcpy window(s)
+            // (releasing encoder slots; final position captured
+            // in stop_card) and force-stops the app. Click must
+            // not select the cell or trigger double-click launch.
+            .when(running, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(32.))
+                        .w(px(24.))
+                        .h(px(24.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_full()
+                        .border_1()
+                        .border_color(rgb(0x5a2d2d))
+                        .bg(rgb(0x2b1d1d))
+                        .text_size(px(11.))
+                        .text_color(rgb(RED))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(RED)).text_color(rgb(0xffffff)))
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(move |this, event: &gpui::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                if event.click_count == 1 {
+                                    this.terminate_app(&term_package);
+                                }
+                                cx.notify();
+                            }),
+                        )
+                        .child("■"),
+                )
+            })
             // Pin toggle: small icon at the cell's top-right corner.
             // Highlighted when pinned, faint otherwise. Clicking it
             // must not select the cell or trigger double-click launch:
